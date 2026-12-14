@@ -39,6 +39,29 @@ class ChatSyncTest {
     private fun page(events: List<MessageItem>, nextBefore: String?, nextBeforeId: String?) =
         EventPage(events, nextBefore, nextBeforeId)
 
+    /**
+     * A ChatSync wired to fakes. The default arrival stream answers the
+     * checkpoint with a fixed cursor and reports no new arrivals, so tests
+     * about the downward walk are not disturbed by the cursor path.
+     */
+    private fun chatSync(
+        fetchPage: suspend (String?, String?) -> EventPage,
+        source: String = "chat",
+        fetchSync: suspend (String?, String?, Boolean) -> SyncPage =
+            { _, _, checkpoint ->
+                if (checkpoint) {
+                    SyncPage(emptyList(), "2026-12-10T10:00:01Z", "checkpoint")
+                } else {
+                    SyncPage(emptyList(), null, null)
+                }
+            },
+    ) = ChatSync(
+        fetchPage = fetchPage,
+        fetchSync = fetchSync,
+        db = db, server = "aws", deviceId = "device-g",
+        source = source,
+    )
+
     /** Save messages straight into the local copy, as an earlier load would have. */
     private fun seed(vararg items: MessageItem) {
         db.upsertEvents(items.map {
@@ -65,9 +88,8 @@ class ChatSyncTest {
             page(listOf(item("3")), null, null),
         )
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ -> pages[calls++] },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.loadAll(dayStart = null)
         assertEquals(3L, result.loadedTotal)
@@ -80,9 +102,8 @@ class ChatSyncTest {
     @Test
     fun samePageTwiceStoresOnce() = runBlocking {
         val same = page(listOf(item("1"), item("2")), null, null)
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ -> same },
-            db = db, server = "aws", deviceId = "device-g",
         )
         sync.loadAll(dayStart = null)
         sync.loadAll(dayStart = null)
@@ -95,7 +116,7 @@ class ChatSyncTest {
         // the catch-up boundary does not move, so the next run re-checks the
         // same ground instead of trusting the partial walk.
         var firstRunCalls = 0
-        val failing = ChatSync(
+        val failing = chatSync(
             fetchPage = { _, _ ->
                 firstRunCalls++
                 if (firstRunCalls == 1) {
@@ -104,7 +125,6 @@ class ChatSyncTest {
                     throw RuntimeException("network down")
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val first = failing.loadAll(dayStart = null)
         assertEquals("network down", first.error)
@@ -113,7 +133,7 @@ class ChatSyncTest {
         // already saved, keeps going, and lands page two. Nothing is lost and
         // no hole is left under the page saved by the failed run.
         var secondRunCalls = 0
-        val resuming = ChatSync(
+        val resuming = chatSync(
             fetchPage = { _, _ ->
                 secondRunCalls++
                 if (secondRunCalls == 1) {
@@ -122,7 +142,6 @@ class ChatSyncTest {
                     page(listOf(item("2")), null, null)
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val second = resuming.loadAll(dayStart = null)
         assertTrue(second.endReached)
@@ -132,7 +151,7 @@ class ChatSyncTest {
     @Test
     fun stopsAtDayBound() = runBlocking {
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ ->
                 calls++
                 if (calls == 1) {
@@ -147,7 +166,6 @@ class ChatSyncTest {
                     page(listOf(item("3", "2026-12-08T10:00:00Z")), null, null)
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.loadAll(dayStart = Instant.parse("2026-12-10T00:00:00Z"))
         assertEquals(1, calls)
@@ -162,12 +180,11 @@ class ChatSyncTest {
         // cancelling — a fixed wall-clock delay is not proof a page was saved,
         // and on a slow runner the first fetch can still be in flight.
         val firstPageSaved = CompletableDeferred<Unit>()
-        val hanging = ChatSync(
+        val hanging = chatSync(
             fetchPage = { _, _ ->
                 delay(50)
                 page(listOf(item("1")), "2026-12-10T10:00:00Z", "1")
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val job = launch {
             hanging.loadAll(dayStart = null) { _, batches, _ ->
@@ -192,7 +209,7 @@ class ChatSyncTest {
         // All days means everything on the server: 300 pages must all land.
         val totalPages = 300
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ ->
                 calls++
                 val id = "m$calls"
@@ -200,7 +217,6 @@ class ChatSyncTest {
                 val nextId = if (calls < totalPages) id else null
                 page(listOf(item(id)), next, nextId)
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.loadAll(dayStart = null)
         assertEquals(totalPages, calls)
@@ -228,7 +244,7 @@ class ChatSyncTest {
             LocalDb.SyncState(null, null, true),
         )
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ ->
                 calls++
                 if (calls == 1) {
@@ -239,7 +255,6 @@ class ChatSyncTest {
                     page(listOf(item("1"), item("2"), item("3")), null, null)
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.loadAll(dayStart = null)
         assertTrue(result.endReached)
@@ -262,7 +277,7 @@ class ChatSyncTest {
             LocalDb.SyncState(null, null, true),
         )
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { before, _ ->
                 calls++
                 if (before == null) {
@@ -274,7 +289,6 @@ class ChatSyncTest {
                     page(emptyList(), null, null)
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.loadAll(dayStart = null)
         // The catch-up walk reaches the end of the list in one fetch, which
@@ -285,63 +299,46 @@ class ChatSyncTest {
     }
 
     @Test
-    fun poisonedDoneWithHoleAtOldEndIsRecoveredByTailProbe() = runBlocking {
-        // The case the head-only probe missed: the newest pages are all saved,
+    fun poisonedDoneWithHoleAtOldEndIsRecoveredByVerificationWalk() = runBlocking {
+        // The case a head-only probe missed: the newest pages are all saved,
         // so the newest page holds nothing new — but older pages were never
-        // walked, and the server still has them. The tail probe asks the
-        // server for anything older than the oldest saved event, finds one,
-        // and the load walks from the start instead of believing "done".
-        db.upsertEvents(
-            listOf(
-                item("1", "2026-12-10T10:00:00Z"),
-                item("2", "2026-12-10T09:00:00Z"),
-            ).map {
-                LocalDb.StoredEvent(
-                    server = "aws", deviceId = "device-g", id = it.id, kind = "message",
-                    source = "chat", app = it.app, conversation = "Preshy", sender = "Preshy",
-                    text = it.text, direction = "in",
-                    capturedAt = it.capturedAt, receivedAt = it.receivedAt,
-                )
-            },
+        // walked, and the server still has them. "Done" without a verified
+        // boundary is not believed: Load all walks the whole list once and
+        // lands the missing older message.
+        seed(
+            item("1", "2026-12-10T10:00:00Z"),
+            item("2", "2026-12-10T09:00:00Z"),
         )
         db.putSyncState(
             "aws", "device-g", "message", "chat",
             LocalDb.SyncState(null, null, true),
         )
         var calls = 0
-        val sync = ChatSync(
-            fetchPage = { before, _ ->
+        val sync = chatSync(
+            fetchPage = { _, _ ->
                 calls++
                 when (calls) {
+                    // Catch-up: newest page, everything already saved, stop.
                     1 -> page(
-                        // Head probe: newest page, everything already saved.
                         listOf(item("1", "2026-12-10T10:00:00Z"), item("2", "2026-12-10T09:00:00Z")),
                         "2026-12-10T09:00:00Z", "2",
                     )
-                    2 -> {
-                        // Tail probe: older than the oldest saved event.
-                        check(before == "2026-12-10T09:00:00Z") {
-                            "tail probe asked before $before, not the oldest saved event"
-                        }
-                        page(listOf(item("3", "2026-12-10T08:00:00Z")), null, null)
-                    }
-                    else -> page(
-                        // The walk from the start: everything, then the end.
-                        listOf(
-                            item("1", "2026-12-10T10:00:00Z"),
-                            item("2", "2026-12-10T09:00:00Z"),
-                            item("3", "2026-12-10T08:00:00Z"),
-                        ),
-                        null, null,
+                    // Verification walk from the newest page down.
+                    2 -> page(
+                        listOf(item("1", "2026-12-10T10:00:00Z"), item("2", "2026-12-10T09:00:00Z")),
+                        "2026-12-10T09:00:00Z", "2",
                     )
+                    else -> page(listOf(item("3", "2026-12-10T08:00:00Z")), null, null)
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.loadAll(dayStart = null)
         assertTrue(result.endReached)
         assertEquals(3L, db.countEvents("aws", "device-g", "message"))
-        assertTrue(db.getSyncState("aws", "device-g", "message", "chat")!!.done)
+        val state = db.getSyncState("aws", "device-g", "message", "chat")!!
+        assertTrue(state.done)
+        // The copy is verified now, so this walk never has to happen again.
+        assertEquals("2026-12-10T10:00:00Z", state.headBefore)
     }
 
     @Test
@@ -355,7 +352,7 @@ class ChatSyncTest {
             LocalDb.SyncState(null, null, true),
         )
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ ->
                 calls++
                 if (calls == 1) {
@@ -364,7 +361,6 @@ class ChatSyncTest {
                     page(listOf(item("2", "2026-12-10T09:00:00Z")), null, null)
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.loadMore()
         assertTrue(result.endReached)
@@ -374,7 +370,7 @@ class ChatSyncTest {
     @Test
     fun emptyPageWithCursorDoesNotEndLoad() = runBlocking {
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ ->
                 calls++
                 when (calls) {
@@ -383,7 +379,6 @@ class ChatSyncTest {
                     else -> page(listOf(item("2")), null, null)
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.loadAll(dayStart = null)
         assertTrue(result.endReached)
@@ -394,12 +389,11 @@ class ChatSyncTest {
     @Test
     fun tooManyEmptyPagesStopsWithErrorNotDone() = runBlocking {
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ ->
                 calls++
                 page(emptyList(), "2026-12-10T10:00:00Z", "e$calls")
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.loadAll(dayStart = null)
         assertEquals("empty_pages", result.error)
@@ -419,11 +413,10 @@ class ChatSyncTest {
             "aws", "device-g", "message", "chat",
             LocalDb.SyncState(null, null, true),
         )
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ ->
                 page(listOf(item("2", "2026-12-10T11:00:00Z"), item("1")), null, null)
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.syncNew()
         assertEquals(1L, result.newSaved)
@@ -440,27 +433,32 @@ class ChatSyncTest {
             "aws", "device-g", "message", "chat",
             LocalDb.SyncState("2026-12-10T10:00:00Z", "1", true),
         )
-        val sync = ChatSync(
+        db.putSyncState(
+            "aws", "device-g", "sync", "chat",
+            LocalDb.SyncState("2026-12-10T10:00:01Z", "1", true),
+        )
+        val sync = chatSync(
             fetchPage = { _, _ -> page(listOf(item("1")), null, null) },
-            db = db, server = "aws", deviceId = "device-g",
         )
         sync.resetSync()
         assertNull(db.getSyncState("aws", "device-g", "message", "chat"))
+        // The arrival cursor goes too, or the next refresh would skip
+        // everything received before it.
+        assertNull(db.getSyncState("aws", "device-g", "sync", "chat"))
     }
 
     @Test
     fun notificationSyncKeepsSeparateStateFromChat() = runBlocking {
-        val chatSync = ChatSync(
+        val chats = chatSync(
             fetchPage = { _, _ -> page(listOf(item("c1")), null, null) },
-            db = db, server = "aws", deviceId = "device-g",
         )
-        val alertSync = ChatSync(
+        val alertSync = chatSync(
             fetchPage = { _, _ ->
                 page(listOf(item("a1").copy(source = "notification")), null, null)
             },
-            db = db, server = "aws", deviceId = "device-g", source = "notification",
+            source = "notification",
         )
-        chatSync.loadAll(dayStart = null)
+        chats.loadAll(dayStart = null)
         alertSync.loadAll(dayStart = null)
         assertEquals(1L, db.countEvents("aws", "device-g", "message", "chat"))
         assertEquals(1L, db.countEvents("aws", "device-g", "message", "notification"))
@@ -490,7 +488,7 @@ class ChatSyncTest {
             ),
         )
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ ->
                 calls++
                 when (calls) {
@@ -508,7 +506,6 @@ class ChatSyncTest {
                     )
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.syncNew()
         assertNull(result.error)
@@ -522,11 +519,14 @@ class ChatSyncTest {
     }
 
     @Test
-    fun syncNewFirstRunClosesExistingHole() = runBlocking {
-        // The hole the old one-page refresh already left: the newest page is
-        // saved, the old copy is saved, and the messages between them are on
-        // the server but not on the phone. With no boundary saved, the first
-        // catch-up walk goes to the end of the list once and fills the hole.
+    fun syncNewFirstRunStopsAtOverlapAndLoadAllFillsHole() = runBlocking {
+        // The hole the old one-page refresh left: the newest page is saved,
+        // the old copy is saved, and the messages between them are on the
+        // server but not on the phone. The first refresh must stop at the
+        // saved page instead of paging through the whole saved history —
+        // that endless walk is what made Refresh newest look stuck. It
+        // marks the arrival cursor, and Load all then walks the list once
+        // and fills the hole.
         seed(
             item("jump", "2026-12-11T09:24:00Z"),
             item("old", "2026-12-10T07:04:00Z"),
@@ -536,28 +536,36 @@ class ChatSyncTest {
             LocalDb.SyncState(null, null, true),
         )
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ ->
                 calls++
                 when (calls) {
-                    1 -> page(
+                    // Refresh and the verification walk both start here.
+                    1, 2 -> page(
                         listOf(item("jump", "2026-12-11T09:24:00Z")),
                         "2026-12-11T09:24:00Z", "jump",
                     )
-                    2 -> page(
+                    3 -> page(
                         listOf(item("hole", "2026-12-10T20:00:00Z")),
                         "2026-12-10T20:00:00Z", "hole",
                     )
                     else -> page(listOf(item("old", "2026-12-10T07:04:00Z")), null, null)
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
-        val result = sync.syncNew()
-        assertNull(result.error)
-        assertEquals(1L, result.newSaved)
+        val refreshed = sync.syncNew()
+        assertNull(refreshed.error)
+        // One page fetched, then it stopped: no paging through saved history.
+        assertEquals(1, calls)
+        assertEquals(0L, refreshed.newSaved)
+        assertEquals(2L, db.countEvents("aws", "device-g", "message"))
+        // The arrival cursor is marked, so later refreshes are exact.
+        val cursor = db.getSyncState("aws", "device-g", "sync", "chat")!!
+        assertTrue(cursor.done)
+        // Load all walks the list once and fills the hole.
+        val loaded = sync.loadAll(dayStart = null)
+        assertTrue(loaded.endReached)
         assertEquals(3L, db.countEvents("aws", "device-g", "message"))
-        assertTrue(result.endReached)
         val state = db.getSyncState("aws", "device-g", "message", "chat")!!
         assertTrue(state.done)
         assertEquals("2026-12-11T09:24:00Z", state.headBefore)
@@ -575,7 +583,7 @@ class ChatSyncTest {
             ),
         )
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { _, _ ->
                 calls++
                 page(
@@ -583,7 +591,6 @@ class ChatSyncTest {
                     "2026-12-10T10:00:00Z", "1",
                 )
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.syncNew()
         assertEquals(1, calls)
@@ -605,7 +612,7 @@ class ChatSyncTest {
             ),
         )
         var calls = 0
-        val failing = ChatSync(
+        val failing = chatSync(
             fetchPage = { _, _ ->
                 calls++
                 if (calls == 1) {
@@ -617,7 +624,6 @@ class ChatSyncTest {
                     throw RuntimeException("network down")
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val first = failing.syncNew()
         assertEquals("network down", first.error)
@@ -629,7 +635,7 @@ class ChatSyncTest {
         // Second walk: page one is already saved but sits above the boundary,
         // so the walk keeps going and lands the message below it.
         var secondCalls = 0
-        val resuming = ChatSync(
+        val resuming = chatSync(
             fetchPage = { _, _ ->
                 secondCalls++
                 when (secondCalls) {
@@ -647,7 +653,6 @@ class ChatSyncTest {
                     )
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val second = resuming.syncNew()
         assertNull(second.error)
@@ -671,7 +676,7 @@ class ChatSyncTest {
             ),
         )
         var calls = 0
-        val sync = ChatSync(
+        val sync = chatSync(
             fetchPage = { before, _ ->
                 calls++
                 if (before == null) {
@@ -689,7 +694,6 @@ class ChatSyncTest {
                     page(emptyList(), null, null)
                 }
             },
-            db = db, server = "aws", deviceId = "device-g",
         )
         val result = sync.loadAll(dayStart = null)
         assertTrue(result.endReached)
@@ -697,5 +701,151 @@ class ChatSyncTest {
         assertEquals(3L, db.countEvents("aws", "device-g", "message"))
         // Two fetches — not a walk of the whole history.
         assertEquals(2, calls)
+    }
+
+    @Test
+    fun cursorSyncLoadsOnlyNewArrivalsAndStops() = runBlocking {
+        // With an arrival cursor saved, Refresh newest loads only what
+        // arrived after it — across as many pages as that takes — and stops
+        // when the server says there is no more. It never pages through
+        // messages already saved on the phone.
+        seed(item("old", "2026-12-10T07:04:00Z"))
+        db.putSyncState(
+            "aws", "device-g", "sync", "chat",
+            LocalDb.SyncState("2026-12-10T07:04:01Z", "old", true),
+        )
+        var pageCalls = 0
+        var syncCalls = 0
+        val sync = chatSync(
+            fetchPage = { _, _ ->
+                pageCalls++
+                page(emptyList(), null, null)
+            },
+            fetchSync = { after, _, checkpoint ->
+                syncCalls++
+                check(!checkpoint) { "cursor exists, checkpoint must not be asked" }
+                when (after) {
+                    "2026-12-10T07:04:01Z" -> SyncPage(
+                        listOf(
+                            item("n1", "2026-12-10T20:00:00Z")
+                                .copy(receivedAt = "2026-12-10T20:00:01Z"),
+                            // Other kinds ride the same stream and are skipped.
+                            item("loc", "2026-12-10T20:05:00Z")
+                                .copy(kind = "location", receivedAt = "2026-12-10T20:05:01Z"),
+                        ),
+                        "2026-12-10T20:05:01Z", "loc",
+                    )
+                    else -> SyncPage(
+                        listOf(
+                            item("n2", "2026-12-11T09:24:00Z")
+                                .copy(receivedAt = "2026-12-11T09:24:01Z"),
+                        ),
+                        null, null,
+                    )
+                }
+            },
+        )
+        val result = sync.syncNew()
+        assertNull(result.error)
+        assertEquals(2L, result.newSaved)
+        assertEquals(3L, db.countEvents("aws", "device-g", "message"))
+        // No downward paging at all, and it stopped at the server's word.
+        assertEquals(0, pageCalls)
+        assertEquals(2, syncCalls)
+        val cursor = db.getSyncState("aws", "device-g", "sync", "chat")!!
+        assertEquals("2026-12-11T09:24:01Z", cursor.nextBefore)
+        assertEquals("n2", cursor.nextBeforeId)
+    }
+
+    @Test
+    fun cursorSyncResumesAfterError() = runBlocking {
+        // A refresh that fails part-way keeps the pages that landed and the
+        // cursor where it stopped, so the next refresh resumes there instead
+        // of starting over or skipping ahead.
+        db.putSyncState(
+            "aws", "device-g", "sync", "chat",
+            LocalDb.SyncState("2026-12-10T07:04:01Z", "old", true),
+        )
+        var syncCalls = 0
+        val failing = chatSync(
+            fetchPage = { _, _ -> page(emptyList(), null, null) },
+            fetchSync = { _, _, _ ->
+                syncCalls++
+                if (syncCalls == 1) {
+                    SyncPage(
+                        listOf(
+                            item("n1", "2026-12-10T20:00:00Z")
+                                .copy(receivedAt = "2026-12-10T20:00:01Z"),
+                        ),
+                        "2026-12-10T20:00:01Z", "n1",
+                    )
+                } else {
+                    throw RuntimeException("network down")
+                }
+            },
+        )
+        val first = failing.syncNew()
+        assertEquals("network down", first.error)
+        assertEquals(1L, first.newSaved)
+        val cursor = db.getSyncState("aws", "device-g", "sync", "chat")!!
+        assertEquals("2026-12-10T20:00:01Z", cursor.nextBefore)
+        assertEquals("n1", cursor.nextBeforeId)
+        // Next refresh resumes after n1 and lands n2.
+        val resuming = chatSync(
+            fetchPage = { _, _ -> page(emptyList(), null, null) },
+            fetchSync = { after, _, _ ->
+                check(after == "2026-12-10T20:00:01Z") { "resumed after $after, not n1" }
+                SyncPage(
+                    listOf(
+                        item("n2", "2026-12-11T09:24:00Z")
+                            .copy(receivedAt = "2026-12-11T09:24:01Z"),
+                    ),
+                    null, null,
+                )
+            },
+        )
+        val second = resuming.syncNew()
+        assertNull(second.error)
+        assertEquals(1L, second.newSaved)
+        assertEquals(2L, db.countEvents("aws", "device-g", "message"))
+    }
+
+    @Test
+    fun chatAndAlertCursorsAreIndependent() = runBlocking {
+        // Chat and alerts scan the same arrival stream with separate
+        // cursors: the chat refresh advancing its cursor must not make the
+        // alerts refresh skip alerts that arrived before it.
+        db.putSyncState(
+            "aws", "device-g", "sync", "chat",
+            LocalDb.SyncState("2026-12-10T07:04:01Z", "old", true),
+        )
+        db.putSyncState(
+            "aws", "device-g", "sync", "notification",
+            LocalDb.SyncState("2026-12-10T07:04:01Z", "old", true),
+        )
+        val stream: suspend (String?, String?, Boolean) -> SyncPage = { _, _, _ ->
+            SyncPage(
+                listOf(
+                    item("c1", "2026-12-10T20:00:00Z")
+                        .copy(receivedAt = "2026-12-10T20:00:01Z"),
+                    item("a1", "2026-12-10T20:01:00Z")
+                        .copy(source = "notification", receivedAt = "2026-12-10T20:01:01Z"),
+                ),
+                null, null,
+            )
+        }
+        val chats = chatSync(
+            fetchPage = { _, _ -> page(emptyList(), null, null) },
+            fetchSync = stream,
+        )
+        val alerts = chatSync(
+            fetchPage = { _, _ -> page(emptyList(), null, null) },
+            source = "notification",
+            fetchSync = stream,
+        )
+        assertEquals(1L, chats.syncNew().newSaved)
+        assertEquals(1L, alerts.syncNew().newSaved)
+        assertEquals(1L, db.countEvents("aws", "device-g", "message", "chat"))
+        assertEquals(1L, db.countEvents("aws", "device-g", "message", "notification"))
     }
 }

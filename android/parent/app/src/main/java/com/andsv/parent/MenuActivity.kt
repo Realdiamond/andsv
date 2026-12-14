@@ -246,6 +246,9 @@ class MenuActivity : AppCompatActivity() {
             .setPositiveButton(R.string.reload) { _, _ ->
                 lifecycleScope.launch(Dispatchers.IO) {
                     db.clearSyncStateForKind(serverId, deviceId, "message")
+                    // Forget the arrival cursors too, or the next refresh
+                    // would skip everything received before them.
+                    db.clearSyncStateForKind(serverId, deviceId, "sync")
                     withContext(Dispatchers.Main) {
                         Toast.makeText(
                             this@MenuActivity, R.string.reloaded, Toast.LENGTH_SHORT,

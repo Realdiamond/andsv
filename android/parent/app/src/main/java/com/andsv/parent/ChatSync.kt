@@ -18,27 +18,41 @@ import kotlin.coroutines.coroutineContext
  * is the only limit, and nothing else is allowed to stop a load early: "All days"
  * means everything on the server for this device, however many pages that takes.
  *
- * "Refresh newest" ([syncNew]) is a catch-up walk, the way WhatsApp catches up after
- * days offline: it starts at the newest message and keeps paging older until it reaches
- * messages that were already verified on this phone, however many thousands that takes.
- * It never jumps to the newest page and stops, because that leaves a hole between the
- * old copy and the new page — messages that are on the server but never load. The walk
- * knows where the verified copy begins from a saved boundary: the newest event verified
- * by the last completed walk. A walk that stops early or fails does not move the
- * boundary, so the next walk re-checks the same ground and the hole cannot survive it.
- * With no boundary saved (first run, or the first run after upgrading from the old
- * one-page refresh), the walk goes to the end of the list once, closing any hole the
- * old refresh left behind.
+ * "Refresh newest" ([syncNew]) catches up the way WhatsApp does after days
+ * offline, using the server's arrival cursor: the phone remembers the last
+ * event it received from the server, and a refresh loads only what arrived
+ * after that point, page after page, however many thousands that takes. The
+ * server says plainly when there is no more, so a refresh always stops. It
+ * never jumps to the newest page and stops, because that leaves a hole
+ * between the old copy and the new page — messages that are on the server
+ * but never load.
+ *
+ * The first refresh has no arrival cursor yet. It marks the server's newest
+ * arrival as the cursor, then walks down from the newest message until it
+ * reaches a page already saved on the phone, filling the recent gap. A hole
+ * older than that — left by the old one-page refresh — is not proven away by
+ * a refresh; Load all walks the whole list once and fills it, and after that
+ * the copy is verified and refreshes stay exact.
  *
  * "Load all" ([loadAll]) catches up first, then walks older history from the saved
  * cursor. It does not restart from the beginning just because new messages arrived.
- * A saved "done" is still never trusted on its own: the catch-up proves the top of
- * the list, and a tail probe asks the server for anything older than the oldest saved
- * event before "done" is believed.
+ * A saved "done" is still never trusted on its own: if the copy was never verified
+ * to the end of the list, Load all walks the whole list once to prove it and fill
+ * any hole; once verified, a tail probe asks the server for anything older than
+ * the oldest saved event before "done" is believed.
  */
 class ChatSync(
     /** Fetches one page of chat messages, newest first. Defaults to the live API. */
     private val fetchPage: suspend (before: String?, beforeId: String?) -> EventPage,
+    /**
+     * Fetches one page of the arrival-ordered sync stream, or the checkpoint
+     * cursor when [checkpoint] is true. Refresh newest runs on this.
+     */
+    private val fetchSync: suspend (
+        after: String?,
+        afterId: String?,
+        checkpoint: Boolean,
+    ) -> SyncPage,
     private val db: LocalDb,
     private val server: String,
     private val deviceId: String,
@@ -95,6 +109,9 @@ class ChatSync(
                 fetchPage = { before, beforeId ->
                     api.eventsPage(deviceId, source = source, limit = PAGE_SIZE, before, beforeId)
                 },
+                fetchSync = { after, afterId, checkpoint ->
+                    api.syncPage(deviceId, after, afterId, checkpoint, PAGE_SIZE)
+                },
                 db = db,
                 server = server,
                 deviceId = deviceId,
@@ -103,20 +120,56 @@ class ChatSync(
     }
 
     /**
-     * Catch up to the newest messages: page from the newest down until the walk
-     * reaches the verified copy, saving every page on the way. However many new
-     * messages arrived since the last load — ten or ten thousand — all of them
-     * land, with no hole left between the old copy and the new ones.
+     * Catch up to the newest messages. With an arrival cursor saved, this
+     * loads only what arrived on the server since the last refresh, page
+     * after page, until the server says there is no more. However many new
+     * messages arrived — ten or ten thousand — all of them land, with no
+     * hole left between the old copy and the new ones, and the refresh
+     * stops as soon as it is caught up.
      * Calls [onProgress] after each finished page with (newSavedSoFar, batches).
      */
     suspend fun syncNew(
         onProgress: (newSavedSoFar: Long, batches: Int) -> Unit = { _, _ -> },
     ): Result = catchUp(dayStart = null, onProgress).result
 
+    /**
+     * The arrival cursor for this source, saved under kind "sync" so it never
+     * mixes with the older-history paging cursor. Chat and alerts each keep
+     * their own, because each scans the same arrival stream for its own
+     * messages and must not skip the other's.
+     */
+    private fun arrivalCursor(): LocalDb.SyncState? =
+        db.getSyncState(server, deviceId, "sync", source)?.takeIf { it.done }
+
+    private fun saveArrivalCursor(after: String, afterId: String) {
+        db.putSyncState(
+            server, deviceId, "sync", source,
+            LocalDb.SyncState(nextBefore = after, nextBeforeId = afterId, done = true),
+        )
+    }
+
     private suspend fun catchUp(
         dayStart: Instant?,
         onProgress: (newSavedSoFar: Long, batches: Int) -> Unit,
     ): CatchUp {
+        // With an arrival cursor, catching up is exact and stops when the
+        // server runs out of new arrivals. No walking through saved history.
+        arrivalCursor()?.let { return cursorSync(it, onProgress) }
+        // First refresh: mark the server's newest arrival first, so anything
+        // arriving while the walk below runs is picked up by the next
+        // refresh instead of falling between the walk and the cursor.
+        val checkpoint = try {
+            fetchSync(null, null, true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val total = db.countEvents(server, deviceId, "message", source)
+            return CatchUp(
+                Result(total, 0, endReached = false, stoppedEarly = false,
+                    error = e.message ?: "load_failed"),
+                exhausted = false, reachedDayBound = false,
+            )
+        }
         val saved = db.getSyncState(server, deviceId, "message", source)
         val boundary = saved?.headBefore?.let { it to (saved.headBeforeId ?: "") }
         var before: String? = null
@@ -161,14 +214,20 @@ class ChatSync(
                     }
                 } else {
                     emptyStreak = 0
-                    // Overlap: a fully saved page that reaches the verified
-                    // boundary. Everything at or older than the boundary was
-                    // proven continuous by an earlier completed walk, and this
-                    // walk just proved continuity from the newest down to here,
-                    // so there is no hole anywhere. Stop.
-                    if (newCount == 0 && boundary != null) {
+                    // Overlap: a fully saved page. With a verified boundary,
+                    // the page must reach it — everything at or older than
+                    // the boundary was proven continuous by an earlier
+                    // completed walk, and this walk just proved continuity
+                    // from the newest down to here, so there is no hole
+                    // anywhere. Without a boundary (first refresh), the
+                    // first fully saved page is where the recent gap ends;
+                    // anything older is Load all's job to prove, not a
+                    // refresh's job to re-walk through half a million
+                    // already-saved messages.
+                    if (newCount == 0) {
                         val oldest = page.events.last()
-                        if (oldest.capturedAt < boundary.first ||
+                        if (boundary == null ||
+                            oldest.capturedAt < boundary.first ||
                             (oldest.capturedAt == boundary.first && oldest.id <= boundary.second)
                         ) {
                             completed = true
@@ -201,9 +260,13 @@ class ChatSync(
             error = e.message ?: "load_failed"
         }
         if (completed) {
-            // Only a completed walk moves the boundary. A walk that failed or
-            // was stopped leaves it where it was, so the next walk re-checks
-            // the same ground and no hole can hide under saved pages.
+            // The boundary moves only when continuity was proven: the walk
+            // reached the end of the list, or reached the previous boundary.
+            // A first-refresh overlap stop proves nothing below it, so the
+            // boundary stays unset and Load all still owes the full proof.
+            // A walk that failed or was stopped saves nothing here, so the
+            // next refresh re-checks the same ground.
+            val proven = exhausted || boundary != null
             val current = db.getSyncState(server, deviceId, "message", source)
             db.putSyncState(
                 server, deviceId, "message", source,
@@ -211,16 +274,103 @@ class ChatSync(
                     nextBefore = if (exhausted) null else current?.nextBefore,
                     nextBeforeId = if (exhausted) null else current?.nextBeforeId,
                     done = exhausted || current?.done == true,
-                    headBefore = newestSeen?.first ?: current?.headBefore,
-                    headBeforeId = newestSeen?.second ?: current?.headBeforeId,
+                    headBefore = if (proven) {
+                        newestSeen?.first ?: current?.headBefore
+                    } else {
+                        current?.headBefore
+                    },
+                    headBeforeId = if (proven) {
+                        newestSeen?.second ?: current?.headBeforeId
+                    } else {
+                        current?.headBeforeId
+                    },
                 ),
             )
+            // From now on, refreshes run on the arrival cursor.
+            val after = checkpoint.nextAfter
+            val afterId = checkpoint.nextAfterId
+            if (after != null && afterId != null) saveArrivalCursor(after, afterId)
         }
         val total = db.countEvents(server, deviceId, "message", source)
         return CatchUp(
             Result(total, batches, exhausted, stoppedEarly = false, error, newSaved),
             exhausted,
             reachedDayBound,
+        )
+    }
+
+    /**
+     * Catch up on the arrival cursor: page the sync stream forward from the
+     * last arrival this phone received, saving this source's messages, until
+     * the server says there is no more. The cursor is saved after every
+     * page, so stopping or failing part-way loses nothing — the next refresh
+     * resumes exactly where this one stopped, the way WhatsApp resumes.
+     * The stream carries every kind of event; only this source's messages
+     * are saved here, and the other source keeps its own cursor over the
+     * same stream so neither skips the other's messages.
+     */
+    private suspend fun cursorSync(
+        cursor: LocalDb.SyncState,
+        onProgress: (newSavedSoFar: Long, batches: Int) -> Unit,
+    ): CatchUp {
+        var after = cursor.nextBefore
+        var afterId = cursor.nextBeforeId
+        var batches = 0
+        var newSaved = 0L
+        var emptyStreak = 0
+        var error: String? = null
+        var caughtUp = false
+        try {
+            while (true) {
+                if (!coroutineContext.isActive) throw CancellationException()
+                val page = fetchSync(after, afterId, false)
+                batches++
+                val mine = page.events.filter {
+                    it.kind == "message" && (it.source ?: "chat") == source
+                }
+                val newCount = mine.count { !db.hasEvent(server, deviceId, it.id) }
+                db.upsertEvents(mine.map { it.toStored(server, deviceId) })
+                newSaved += newCount
+                // Advance the cursor past everything the server just sent,
+                // saved here or not, and persist it before the next page.
+                val last = page.events.lastOrNull()
+                val newAfter = page.nextAfter ?: last?.receivedAt
+                val newAfterId = page.nextAfterId ?: last?.id
+                if (newAfter != null && newAfterId != null &&
+                    (newAfter != after || newAfterId != afterId)
+                ) {
+                    after = newAfter
+                    afterId = newAfterId
+                    saveArrivalCursor(after, afterId)
+                }
+                onProgress(newSaved, batches)
+                // A null nextAfter is the server saying "no more arrivals".
+                // A failed request cannot fake this: Api.syncPage throws.
+                if (page.nextAfter == null) {
+                    caughtUp = true
+                    break
+                }
+                if (page.events.isEmpty()) {
+                    emptyStreak++
+                    if (emptyStreak > MAX_EMPTY_PAGES) {
+                        error = "empty_pages"
+                        break
+                    }
+                } else {
+                    emptyStreak = 0
+                }
+                yield()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: "load_failed"
+        }
+        val total = db.countEvents(server, deviceId, "message", source)
+        return CatchUp(
+            Result(total, batches, endReached = caughtUp, stoppedEarly = false, error, newSaved),
+            exhausted = false,
+            reachedDayBound = false,
         )
     }
 
@@ -252,10 +402,21 @@ class ChatSync(
             return Result(total, batches, endReached = false, stoppedEarly = false, newSaved = newSaved)
         }
         val saved = db.getSyncState(server, deviceId, "message", source)
+        if (saved?.done == true && saved.headBefore == null && !caught.exhausted) {
+            // "Done" was saved but the copy was never verified to the end of
+            // the list, so a hole can hide in the middle where neither the
+            // catch-up nor a tail probe can see it. Walk the whole list once,
+            // newest to oldest, filling whatever is missing. This is the one
+            // long walk, it only happens on Load all, it shows progress and
+            // can be stopped and resumed, and it never has to happen again:
+            // reaching the end sets the verified boundary.
+            return walkOlder(dayStart, null, null, batches, newSaved, onProgress)
+        }
         if (saved?.done == true && !caught.exhausted) {
-            // The top is proven by the catch-up. Before believing "done", probe
-            // the tail: anything older than the oldest saved event means older
-            // history exists that was never saved.
+            // The copy is verified and the top is proven by the catch-up.
+            // Before believing "done", probe the tail: anything older than
+            // the oldest saved event means older history exists that was
+            // never saved.
             val tailClean = try {
                 tailProbe()
             } catch (e: CancellationException) {
@@ -447,6 +608,7 @@ class ChatSync(
     /** Forget where loading got to, so the next Load all walks from the newest page. */
     fun resetSync() {
         db.clearSyncState(server, deviceId, "message", source)
+        db.clearSyncState(server, deviceId, "sync", source)
     }
 
     private fun parseOrNull(text: String): Instant? =

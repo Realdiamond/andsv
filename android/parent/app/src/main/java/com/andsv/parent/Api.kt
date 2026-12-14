@@ -35,6 +35,9 @@ data class MessageItem(
     val direction: String?,
     val capturedAt: String,
     val receivedAt: String?,
+    /** Event kind from the server: "message" for chats and alerts, other kinds
+     *  (location, status, usage) only arrive through the sync stream. */
+    val kind: String = "message",
 )
 
 data class CallItem(
@@ -107,6 +110,13 @@ data class EventPage(
     val events: List<MessageItem>,
     val nextBefore: String?,
     val nextBeforeId: String?,
+)
+
+/** One page of the arrival-ordered sync stream (see Api.syncPage). */
+data class SyncPage(
+    val events: List<MessageItem>,
+    val nextAfter: String?,
+    val nextAfterId: String?,
 )
 
 /** A server from the owner-signed list, plus the two built-in defaults. */
@@ -204,6 +214,42 @@ class Api(private val baseUrl: String, private val token: String? = null) {
             events,
             root.optStringOrNull("nextBefore"),
             root.optStringOrNull("nextBeforeId"),
+        )
+    }
+
+    /**
+     * One page of the sync stream: every event the server received after the
+     * (after, afterId) cursor, oldest arrival first. This is how Refresh
+     * newest catches up — it loads only what arrived since the last refresh,
+     * however many thousands that is, and the server says plainly when there
+     * is no more (nextAfter null). With checkpoint = true the server returns
+     * no events, only the cursor of the newest arrival, so a first refresh
+     * can mark "caught up to here" without downloading the whole history.
+     * Throws on a non-2xx response, so a failure can never look like the end.
+     */
+    suspend fun syncPage(
+        deviceId: String,
+        after: String? = null,
+        afterId: String? = null,
+        checkpoint: Boolean = false,
+        limit: Int = 500,
+    ): SyncPage = withContext(Dispatchers.IO) {
+        val params = StringBuilder("limit=$limit")
+        if (checkpoint) params.append("&checkpoint=1")
+        if (after != null) params.append("&after=").append(URLEncoder.encode(after, "UTF-8"))
+        if (afterId != null) params.append("&afterId=").append(URLEncoder.encode(afterId, "UTF-8"))
+        val path = "/v1/devices/" + URLEncoder.encode(deviceId, "UTF-8") + "/sync?$params"
+        val (code, text) = request("GET", path, null)
+        if (code !in 200..299) throw java.io.IOException("server_error_$code")
+        val root = JSONObject(text)
+        val arr = root.getJSONArray("events")
+        val events = (0 until arr.length()).mapNotNull { i ->
+            eventFromJson(arr.getJSONObject(i))
+        }
+        SyncPage(
+            events,
+            root.optStringOrNull("nextAfter"),
+            root.optStringOrNull("nextAfterId"),
         )
     }
 
@@ -591,6 +637,7 @@ class Api(private val baseUrl: String, private val token: String? = null) {
             direction = p.optStringOrNull("direction"),
             capturedAt = o.optString("capturedAt", ""),
             receivedAt = o.optStringOrNull("receivedAt"),
+            kind = o.optString("kind", "message"),
         )
     }
 
