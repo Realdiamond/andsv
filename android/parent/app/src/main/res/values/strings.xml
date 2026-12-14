@@ -225,6 +225,16 @@
     <string name="watch_summary_day">%1$s %2$s</string>
     <string name="no_matches_day">Nothing matched %1$s. Try another day.</string>
     <string name="all_days">All days</string>
+    <string name="fresh_up_to_date">Up to date with the server.</string>
+    <string name="fresh_behind">Behind the server by %1$s. Tap Refresh newest to catch up.</string>
+    <string name="fresh_behind_unknown">The server has newer messages. Tap Refresh newest to catch up.</string>
+    <string name="fresh_never">Not synced with this server yet. Tap Refresh newest.</string>
+    <string name="fresh_incomplete">Older history is not fully loaded yet. Run Load all once to complete it.</string>
+    <string name="fresh_checking">Checking against the server…</string>
+    <string name="watch_searching_phone">Searching the copy saved on this phone…</string>
+    <string name="watch_saved_on_phone">Matches are saved on this phone and grow as new messages arrive.</string>
+    <string name="watch_fill_from_server">Search server for what this phone is missing</string>
+    <string name="watch_searching_server">Searching the server…</string>
 
     <!-- Diagnostics page -->
     <string name="diagnostics_title">Diagnostics</string>

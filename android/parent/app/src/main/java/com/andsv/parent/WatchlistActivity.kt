@@ -22,14 +22,17 @@ import kotlinx.coroutines.withContext
  * and numbers match on digits only — the same rule the server uses.
  *
  * The list works like the browser: an "All matches" row first, then one row
- * per term. Tapping a row opens a new page with that search's results — the
- * search runs against the server's database and the result is saved on the
- * phone, so the page shows the saved copy at once and updates itself.
+ * per term. The search itself runs on the copy saved on this phone, not the
+ * server: matches are saved per keyword, only new messages are checked each
+ * time, and opening a keyword shows its saved matches at once. The status
+ * line says how current the phone copy is compared with the server, so it is
+ * always clear whether the local matches are the full truth.
  */
 class WatchlistActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityWatchlistBinding
     private lateinit var store: Store
+    private lateinit var db: LocalDb
 
     private var deviceId: String = ""
     private var deviceName: String = ""
@@ -38,6 +41,7 @@ class WatchlistActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = Store(this)
+        db = LocalDb(this)
         serverId = store.currentServerId
         deviceId = intent.getStringExtra("deviceId") ?: ""
         deviceName = intent.getStringExtra("deviceName") ?: getString(R.string.app_name)
@@ -56,10 +60,46 @@ class WatchlistActivity : AppCompatActivity() {
 
     private fun api() = Api(store.baseUrl, store.tokenFor(serverId))
 
+    override fun onDestroy() {
+        db.close()
+        super.onDestroy()
+    }
+
     private fun load() {
         lifecycleScope.launch(Dispatchers.IO) {
-            val terms = api().watchTerms(deviceId)
-            withContext(Dispatchers.Main) { render(terms) }
+            val serverTerms = api().watchTerms(deviceId)
+            // If the server cannot be reached, fall back to the keywords
+            // already saved on this phone so their matches stay reachable.
+            val terms = if (serverTerms.isNotEmpty()) {
+                serverTerms
+            } else {
+                db.knownWatchTerms(serverId, deviceId)
+                    .map { WatchTerm(id = "", term = it, createdAt = null) }
+            }
+            withContext(Dispatchers.Main) {
+                render(terms)
+                binding.status.text = getString(R.string.watch_searching_phone)
+            }
+            // Check only the messages saved since the last scan, for every
+            // keyword at once, and save any new matches on the phone.
+            WatchLocal.scan(db, serverId, deviceId, terms.map { it.term })
+            val freshness = try {
+                Freshness.check(api(), db, serverId, deviceId)
+            } catch (e: Exception) {
+                null
+            }
+            withContext(Dispatchers.Main) {
+                binding.status.text = when {
+                    freshness == null -> getString(R.string.not_available_server)
+                    freshness.neverSynced -> getString(R.string.fresh_never)
+                    !freshness.current && freshness.behindBy != null -> getString(
+                        R.string.fresh_behind, Freshness.describe(freshness.behindBy),
+                    )
+                    !freshness.current -> getString(R.string.fresh_behind_unknown)
+                    !freshness.verifiedComplete -> getString(R.string.fresh_incomplete)
+                    else -> getString(R.string.watch_saved_on_phone)
+                }
+            }
         }
     }
 
@@ -127,17 +167,20 @@ class WatchlistActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val delete = Button(this).apply {
-            text = getString(R.string.delete)
-            setOnClickListener {
-                lifecycleScope.launch(Dispatchers.IO) {
-                    api().deleteWatchTerm(deviceId, term.id)
-                    withContext(Dispatchers.Main) { load() }
+        row.addView(name)
+        if (term.id.isNotEmpty()) {
+            val delete = Button(this).apply {
+                text = getString(R.string.delete)
+                setOnClickListener {
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        api().deleteWatchTerm(deviceId, term.id)
+                        db.deleteWatchTermLocal(serverId, deviceId, term.term)
+                        withContext(Dispatchers.Main) { load() }
+                    }
                 }
             }
+            row.addView(delete)
         }
-        row.addView(name)
-        row.addView(delete)
         return row
     }
 

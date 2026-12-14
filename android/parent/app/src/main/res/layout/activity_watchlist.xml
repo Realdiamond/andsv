@@ -81,6 +81,14 @@
                 android:layout_marginStart="8dp"
                 android:text="@string/add" />
         </LinearLayout>
+
+        <TextView
+            android:id="@+id/status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:textColor="@color/muted"
+            android:textSize="13sp" />
     </LinearLayout>
 
     <ScrollView

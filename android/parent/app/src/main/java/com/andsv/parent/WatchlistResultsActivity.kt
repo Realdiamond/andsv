@@ -32,11 +32,14 @@ import kotlinx.coroutines.withContext
  * then the matches grouped by chat or contact, the keyword highlighted,
  * each labelled Chat, Alert or Call with its time.
  *
- * The search runs against the server's database, not just the copy saved
- * on this phone, and the result is saved on the phone: opening the page
- * shows the saved copy at once, then a fresh server search replaces it,
- * so the list updates itself for the latest every time it is opened.
- * The Day filter only changes what is shown, never what is saved.
+ * The matches come from the copy saved on this phone: opening the page
+ * checks only the messages saved since the last scan, adds any new
+ * matches to the saved list, and shows it at once — no server search, no
+ * 5,000-message limit. The status line says how current the phone copy
+ * is compared with the server; when it is behind or incomplete, one
+ * button asks the server for what this phone is missing and saves those
+ * matches here too. The Day filter only changes what is shown, never
+ * what is saved.
  */
 class WatchlistResultsActivity : AppCompatActivity() {
 
@@ -83,41 +86,82 @@ class WatchlistResultsActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun cacheKey(): String = term ?: ""
-
     private fun load() {
-        val api = Api(store.baseUrl, store.tokenFor(serverId))
-        // Saved copy first, so the page is never empty while the server is asked.
+        binding.fillFromServer.setOnClickListener { fillFromServer() }
         lifecycleScope.launch(Dispatchers.IO) {
-            val saved = db.getWatchResults(serverId, deviceId, cacheKey())
-            val savedAt = db.watchResultsFetchedAt(serverId, deviceId, cacheKey())
             withContext(Dispatchers.Main) {
-                if (saved != null) {
-                    show(api.parseWatchMatches(saved))
-                    binding.status.text = savedAt?.let {
-                        getString(
-                            R.string.watch_saved_at,
-                            TimeFormat.formatDayTime(
-                                java.time.Instant.ofEpochMilli(it).toString(),
-                            ),
-                        )
-                    }.orEmpty()
-                } else {
-                    binding.status.text = getString(R.string.loading)
+                binding.status.text = getString(R.string.watch_searching_phone)
+            }
+            // Keywords to scan: this page's keyword, or every known keyword
+            // for the All matches view.
+            val terms = if (term != null) {
+                listOf(term!!)
+            } else {
+                val serverTerms = Api(store.baseUrl, store.tokenFor(serverId))
+                    .watchTerms(deviceId).map { it.term }
+                serverTerms.ifEmpty { db.knownWatchTerms(serverId, deviceId) }
+            }
+            WatchLocal.scan(db, serverId, deviceId, terms)
+            showLocal()
+            val freshness = try {
+                Freshness.check(
+                    Api(store.baseUrl, store.tokenFor(serverId)), db, serverId, deviceId,
+                )
+            } catch (e: Exception) {
+                null
+            }
+            withContext(Dispatchers.Main) {
+                val incomplete = freshness == null || freshness.neverSynced ||
+                    !freshness.current || !freshness.verifiedComplete
+                binding.fillFromServer.visibility =
+                    if (incomplete) View.VISIBLE else View.GONE
+                binding.status.text = when {
+                    freshness == null -> getString(R.string.not_available_server)
+                    freshness.neverSynced -> getString(R.string.fresh_never)
+                    !freshness.current && freshness.behindBy != null -> getString(
+                        R.string.fresh_behind, Freshness.describe(freshness.behindBy),
+                    )
+                    !freshness.current -> getString(R.string.fresh_behind_unknown)
+                    !freshness.verifiedComplete -> getString(R.string.fresh_incomplete)
+                    else -> getString(R.string.watch_saved_on_phone)
                 }
             }
-            // Fresh search against the server's database, then save it on the phone.
+        }
+    }
+
+    /** Show the matches saved on this phone for this page. */
+    private suspend fun showLocal() {
+        val total = db.countWatchMatches(serverId, deviceId, term)
+        val saved = db.watchMatches(serverId, deviceId, term)
+        withContext(Dispatchers.Main) {
+            show(WatchLocal.grouped(saved, total))
+        }
+    }
+
+    /**
+     * Ask the server for matches this phone copy is missing and save them
+     * here, so they stay. The server scan covers its most recent messages
+     * and calls; the phone copy covers everything loaded onto it.
+     */
+    private fun fillFromServer() {
+        binding.fillFromServer.isEnabled = false
+        binding.status.text = getString(R.string.watch_searching_server)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val api = Api(store.baseUrl, store.tokenFor(serverId))
             val raw = api.watchMatchesRaw(deviceId, term)
+            if (raw != null) {
+                WatchLocal.mergeServerMatches(
+                    db, serverId, deviceId, api.parseWatchMatches(raw),
+                )
+                showLocal()
+            }
             withContext(Dispatchers.Main) {
-                if (raw == null) {
-                    if (saved == null) {
-                        binding.status.text = getString(R.string.not_available_server)
-                    }
-                    return@withContext
+                binding.fillFromServer.isEnabled = true
+                binding.status.text = if (raw == null) {
+                    getString(R.string.not_available_server)
+                } else {
+                    getString(R.string.watch_updated)
                 }
-                db.putWatchResults(serverId, deviceId, cacheKey(), raw)
-                show(api.parseWatchMatches(raw))
-                binding.status.text = getString(R.string.watch_updated)
             }
         }
     }

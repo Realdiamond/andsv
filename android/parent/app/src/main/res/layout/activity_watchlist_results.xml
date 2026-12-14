@@ -97,6 +97,17 @@
             android:layout_marginTop="4dp"
             android:textColor="@color/muted"
             android:textSize="13sp" />
+
+        <!-- Only shown when the phone copy is behind or incomplete: ask the
+             server for what this phone is missing and save it here. -->
+        <Button
+            android:id="@+id/fillFromServer"
+            style="@style/Widget.Andsv.Button.Secondary"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="10dp"
+            android:text="@string/watch_fill_from_server"
+            android:visibility="gone" />
     </LinearLayout>
 
     <ScrollView

@@ -11,8 +11,8 @@ android {
         applicationId = "com.andsv.parent"
         minSdk = 26
         targetSdk = 34
-        versionCode = 14
-        versionName = "0.8.5"
+        versionCode = 15
+        versionName = "0.8.6"
     }
 
     // Stable signing key (committed under android/signing) shared across builds — see the child

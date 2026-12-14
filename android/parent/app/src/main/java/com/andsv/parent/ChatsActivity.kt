@@ -382,6 +382,34 @@ class ChatsActivity : AppCompatActivity() {
             withContext(Dispatchers.Main) {
                 binding.savedLine.text = getString(R.string.saved_on_phone, count, mb)
             }
+            refreshFreshness()
+        }
+    }
+
+    /**
+     * Compare the saved copy with the server and say plainly how current
+     * it is: up to date, behind by an exact time, or older history not
+     * fully loaded yet. Never guesses — if the server cannot be reached,
+     * the line says the check failed.
+     */
+    private suspend fun refreshFreshness() {
+        val api = Api(store.baseUrl, store.tokenFor(serverId))
+        val text = try {
+            val state = Freshness.check(api, db, serverId, deviceId)
+            when {
+                state.neverSynced -> getString(R.string.fresh_never)
+                !state.current && state.behindBy != null -> getString(
+                    R.string.fresh_behind, Freshness.describe(state.behindBy),
+                )
+                !state.current -> getString(R.string.fresh_behind_unknown)
+                !state.verifiedComplete -> getString(R.string.fresh_incomplete)
+                else -> getString(R.string.fresh_up_to_date)
+            }
+        } catch (e: Exception) {
+            getString(R.string.not_available_server)
+        }
+        withContext(Dispatchers.Main) {
+            binding.freshnessLine.text = text
         }
     }
 

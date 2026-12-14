@@ -21,7 +21,7 @@ import android.database.sqlite.SQLiteOpenHelper
  * histories.
  */
 class LocalDb(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "andsv_parent.db", null, 3) {
+    SQLiteOpenHelper(context.applicationContext, "andsv_parent.db", null, 4) {
 
     companion object {
         /**
@@ -104,6 +104,40 @@ class LocalDb(context: Context) :
                 "json TEXT NOT NULL, " +
                 "PRIMARY KEY (server, device_id, term))",
         )
+
+        // Watchlist matches found on this phone, saved per keyword. The local
+        // search fills this from the saved copy once, then only new messages
+        // are checked and their matches added, so opening a keyword never
+        // re-searches the whole history or the server.
+        db.execSQL(
+            "CREATE TABLE watch_matches (" +
+                "server TEXT NOT NULL, " +
+                "device_id TEXT NOT NULL, " +
+                "term TEXT NOT NULL, " +
+                "event_id TEXT NOT NULL, " +
+                "kind TEXT NOT NULL, " +
+                "source TEXT, " +
+                "app TEXT, " +
+                "conversation TEXT, " +
+                "sender TEXT, " +
+                "text TEXT, " +
+                "number TEXT, " +
+                "name TEXT, " +
+                "direction TEXT, " +
+                "captured_at TEXT NOT NULL, " +
+                "PRIMARY KEY (server, device_id, term, event_id))",
+        )
+        // How far the local watchlist search has scanned the saved copy for
+        // each keyword (events rowid). New messages land with higher rowids,
+        // so the next scan only checks those.
+        db.execSQL(
+            "CREATE TABLE watch_scan (" +
+                "server TEXT NOT NULL, " +
+                "device_id TEXT NOT NULL, " +
+                "term TEXT NOT NULL, " +
+                "scanned_rowid INTEGER NOT NULL DEFAULT 0, " +
+                "PRIMARY KEY (server, device_id, term))",
+        )
         ftsAvailable = try {
             db.execSQL(
                 "CREATE VIRTUAL TABLE events_fts USING fts5(" +
@@ -116,6 +150,25 @@ class LocalDb(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Version 4 adds the on-phone watchlist matches and scan progress.
+        // Existing messages and sync state are kept exactly as they are; the
+        // first watchlist open after upgrading scans the saved copy once.
+        if (oldVersion < 4) {
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS watch_matches (" +
+                    "server TEXT NOT NULL, device_id TEXT NOT NULL, term TEXT NOT NULL, " +
+                    "event_id TEXT NOT NULL, kind TEXT NOT NULL, source TEXT, app TEXT, " +
+                    "conversation TEXT, sender TEXT, text TEXT, number TEXT, name TEXT, " +
+                    "direction TEXT, captured_at TEXT NOT NULL, " +
+                    "PRIMARY KEY (server, device_id, term, event_id))",
+            )
+            db.execSQL(
+                "CREATE TABLE IF NOT EXISTS watch_scan (" +
+                    "server TEXT NOT NULL, device_id TEXT NOT NULL, term TEXT NOT NULL, " +
+                    "scanned_rowid INTEGER NOT NULL DEFAULT 0, " +
+                    "PRIMARY KEY (server, device_id, term))",
+            )
+        }
         // Version 3 adds the catch-up boundary to sync_state: the newest event
         // verified by the last completed "Refresh newest" walk, so the next
         // walk knows where the already-verified copy begins and can stop
@@ -826,6 +879,195 @@ class LocalDb(context: Context) :
         }
     }
 
+
+    /** Keywords the phone has watchlist matches or scan progress for. */
+    fun knownWatchTerms(server: String, deviceId: String): List<String> {
+        val db = readableDatabase
+        db.rawQuery(
+            "SELECT term FROM watch_scan WHERE server = ? AND device_id = ? ORDER BY term",
+            arrayOf(server, deviceId),
+        ).use { c ->
+            val out = mutableListOf<String>()
+            while (c.moveToNext()) out.add(c.getString(0))
+            return out
+        }
+    }
+
+    /** How far the local watchlist search scanned for [term] (events rowid). */
+    fun watchScanRowId(server: String, deviceId: String, term: String): Long {
+        val db = readableDatabase
+        db.rawQuery(
+            "SELECT scanned_rowid FROM watch_scan " +
+                "WHERE server = ? AND device_id = ? AND term = ?",
+            arrayOf(server, deviceId, term),
+        ).use { c ->
+            return if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+    }
+
+    fun putWatchScan(server: String, deviceId: String, term: String, scannedRowId: Long) {
+        val values = ContentValues().apply {
+            put("server", server)
+            put("device_id", deviceId)
+            put("term", term)
+            put("scanned_rowid", scannedRowId)
+        }
+        writableDatabase.insertWithOnConflict(
+            "watch_scan", null, values, SQLiteDatabase.CONFLICT_REPLACE,
+        )
+    }
+
+    /** Forget one keyword's saved matches and scan progress (term removed). */
+    fun deleteWatchTermLocal(server: String, deviceId: String, term: String) {
+        val db = writableDatabase
+        db.delete(
+            "watch_matches", "server = ? AND device_id = ? AND term = ?",
+            arrayOf(server, deviceId, term),
+        )
+        db.delete(
+            "watch_scan", "server = ? AND device_id = ? AND term = ?",
+            arrayOf(server, deviceId, term),
+        )
+    }
+
+    /** Save watchlist matches found on the phone or merged from the server. */
+    fun insertWatchMatches(server: String, deviceId: String, matches: List<LocalWatchMatch>) {
+        if (matches.isEmpty()) return
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            for (m in matches) {
+                val values = ContentValues().apply {
+                    put("server", server)
+                    put("device_id", deviceId)
+                    put("term", m.term)
+                    put("event_id", m.eventId)
+                    put("kind", m.kind)
+                    put("source", m.source)
+                    put("app", m.app)
+                    put("conversation", m.conversation)
+                    put("sender", m.sender)
+                    put("text", m.text)
+                    put("number", m.number)
+                    put("name", m.name)
+                    put("direction", m.direction)
+                    put("captured_at", m.capturedAt)
+                }
+                db.insertWithOnConflict(
+                    "watch_matches", null, values, SQLiteDatabase.CONFLICT_IGNORE,
+                )
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * Saved watchlist matches, newest first. [term] null means every keyword
+     * (the All matches view); each match carries the keyword it matched.
+     */
+    fun watchMatches(
+        server: String,
+        deviceId: String,
+        term: String?,
+        limit: Int = 5000,
+    ): List<LocalWatchMatch> {
+        val db = readableDatabase
+        val where = if (term == null) {
+            "server = ? AND device_id = ?"
+        } else {
+            "server = ? AND device_id = ? AND term = ?"
+        }
+        val args = if (term == null) {
+            arrayOf(server, deviceId, limit.toString())
+        } else {
+            arrayOf(server, deviceId, term, limit.toString())
+        }
+        db.rawQuery(
+            "SELECT term, event_id, kind, source, app, conversation, sender, text, " +
+                "number, name, direction, captured_at FROM watch_matches " +
+                "WHERE $where ORDER BY captured_at DESC, event_id DESC LIMIT ?",
+            args,
+        ).use { c ->
+            val out = mutableListOf<LocalWatchMatch>()
+            while (c.moveToNext()) {
+                out.add(
+                    LocalWatchMatch(
+                        term = c.getString(0),
+                        eventId = c.getString(1),
+                        kind = c.getString(2),
+                        source = c.getString(3),
+                        app = c.getString(4),
+                        conversation = c.getString(5),
+                        sender = c.getString(6),
+                        text = c.getString(7),
+                        number = c.getString(8),
+                        name = c.getString(9),
+                        direction = c.getString(10),
+                        capturedAt = c.getString(11),
+                    ),
+                )
+            }
+            return out
+        }
+    }
+
+    fun countWatchMatches(server: String, deviceId: String, term: String?): Long {
+        val db = readableDatabase
+        val where = if (term == null) {
+            "server = ? AND device_id = ?"
+        } else {
+            "server = ? AND device_id = ? AND term = ?"
+        }
+        val args = if (term == null) arrayOf(server, deviceId) else arrayOf(server, deviceId, term)
+        db.rawQuery("SELECT COUNT(*) FROM watch_matches WHERE $where", args).use { c ->
+            return if (c.moveToFirst()) c.getLong(0) else 0L
+        }
+    }
+
+    /**
+     * Saved messages after [afterRowId], oldest-saved first, for the local
+     * watchlist scan. Returns (rowid, event) pairs so the scan can remember
+     * exactly how far it got.
+     */
+    fun messageEventsAfterRowId(
+        server: String,
+        deviceId: String,
+        afterRowId: Long,
+        limit: Int,
+    ): List<Pair<Long, StoredEvent>> {
+        val db = readableDatabase
+        db.rawQuery(
+            "SELECT rowid, id, kind, source, app, conversation, sender, text, " +
+                "direction, captured_at, received_at FROM events " +
+                "WHERE server = ? AND device_id = ? AND kind = 'message' AND rowid > ? " +
+                "ORDER BY rowid ASC LIMIT ?",
+            arrayOf(server, deviceId, afterRowId.toString(), limit.toString()),
+        ).use { c ->
+            val out = mutableListOf<Pair<Long, StoredEvent>>()
+            while (c.moveToNext()) {
+                out.add(
+                    c.getLong(0) to StoredEvent(
+                        server = server,
+                        deviceId = deviceId,
+                        id = c.getString(1),
+                        kind = c.getString(2),
+                        source = c.getString(3),
+                        app = c.getString(4),
+                        conversation = c.getString(5),
+                        sender = c.getString(6),
+                        text = c.getString(7),
+                        direction = c.getString(8),
+                        capturedAt = c.getString(9),
+                        receivedAt = c.getString(10),
+                    ),
+                )
+            }
+            return out
+        }
+    }
+
     fun searchWordFor(server: String, deviceId: String, app: String): String {
         val db = readableDatabase
         db.rawQuery(
@@ -867,6 +1109,8 @@ class LocalDb(context: Context) :
             db.delete("sync_state", "server = ? AND device_id = ?", arrayOf(server, deviceId))
             db.delete("search_words", "server = ? AND device_id = ?", arrayOf(server, deviceId))
             db.delete("watch_results", "server = ? AND device_id = ?", arrayOf(server, deviceId))
+            db.delete("watch_matches", "server = ? AND device_id = ?", arrayOf(server, deviceId))
+            db.delete("watch_scan", "server = ? AND device_id = ?", arrayOf(server, deviceId))
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
