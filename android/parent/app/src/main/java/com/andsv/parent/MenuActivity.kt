@@ -203,10 +203,28 @@ class MenuActivity : AppCompatActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val api = Api(store.baseUrl, store.tokenFor(serverId))
-                ChatSync.fromApiForSource(api, db, serverId, deviceId, "chat").syncNew()
-                ChatSync.fromApiForSource(api, db, serverId, deviceId, "notification").syncNew()
+                // Sync new is a catch-up walk now: it loads everything from
+                // where the saved copy stopped to the newest message, so it
+                // can take a while the first time. Report a failure honestly
+                // instead of toasting success over a stopped walk.
+                val chat = ChatSync.fromApiForSource(api, db, serverId, deviceId, "chat").syncNew()
+                val alerts =
+                    ChatSync.fromApiForSource(api, db, serverId, deviceId, "notification").syncNew()
+                val error = chat.error ?: alerts.error
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(this@MenuActivity, R.string.synced_new, Toast.LENGTH_SHORT).show()
+                    if (error != null) {
+                        Toast.makeText(
+                            this@MenuActivity,
+                            getString(R.string.load_failed, error),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            this@MenuActivity,
+                            getString(R.string.synced_new_count, chat.newSaved + alerts.newSaved),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
                     refreshSavedLine()
                 }
             } catch (e: Exception) {

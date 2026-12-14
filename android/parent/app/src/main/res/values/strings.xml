@@ -40,6 +40,11 @@
     <string name="stop_loading">Stop loading</string>
     <string name="sync_new">Sync new</string>
     <string name="refresh_newest">Refresh newest</string>
+    <string name="filters">Filters</string>
+    <string name="hide_filters">Hide filters</string>
+    <string name="loading_newest">Loading newest messages…</string>
+    <string name="loading_newest_progress">Loading newest messages… %1$d so far — %2$d batches.</string>
+    <string name="synced_new_count">New messages synced. %1$d new.</string>
     <string name="load_more_conversations">Load more conversations</string>
     <string name="all_conversations_loaded">All conversations shown.</string>
     <string name="no_chats_loaded">No chats saved yet. Tap “Load all messages” to save them on this phone.</string>

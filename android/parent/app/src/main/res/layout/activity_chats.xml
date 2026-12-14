@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Chats tab: search on top, Day and App as chips (not dropdowns), conversation
-     cards, then Load more / Load all. -->
+<!-- Chats tab: slim header so the conversation list gets the screen. Search and
+     Refresh newest stay visible; Day, App, Load all and Load more live behind
+     the Filters button, hidden until tapped. The old stacked block of search,
+     two dropdowns and three buttons took a quarter of the screen. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
@@ -12,7 +14,7 @@
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:paddingStart="20dp"
-        android:paddingTop="20dp"
+        android:paddingTop="14dp"
         android:paddingEnd="20dp">
 
         <LinearLayout
@@ -56,8 +58,8 @@
         <EditText
             android:id="@+id/search"
             android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:layout_marginTop="14dp"
+            android:layout_height="48dp"
+            android:layout_marginTop="10dp"
             android:background="@drawable/search_bg"
             android:hint="@string/search_chats_hint"
             android:inputType="text"
@@ -68,83 +70,121 @@
             android:textColorHint="@color/faint"
             android:textSize="15sp" />
 
+        <!-- Refresh newest catches up from where the saved copy stopped to the
+             newest message, however many that takes. Pulling the list down
+             does the same thing. Filters opens the panel below. -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="12dp"
-            android:orientation="horizontal">
-
-            <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:orientation="vertical">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/day_label"
-                    android:textColor="@color/muted"
-                    android:textSize="13sp" />
-
-                <Spinner
-                    android:id="@+id/daySpinner"
-                    android:layout_width="match_parent"
-                    android:layout_height="48dp"
-                    android:layout_marginTop="4dp"
-                    android:background="@drawable/search_bg"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp" />
-            </LinearLayout>
-
-            <LinearLayout
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="12dp"
-                android:layout_weight="1"
-                android:orientation="vertical">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="@string/app_label"
-                    android:textColor="@color/muted"
-                    android:textSize="13sp" />
-
-                <Spinner
-                    android:id="@+id/appSpinner"
-                    android:layout_width="match_parent"
-                    android:layout_height="48dp"
-                    android:layout_marginTop="4dp"
-                    android:background="@drawable/search_bg"
-                    android:paddingStart="12dp"
-                    android:paddingEnd="12dp" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <!-- Load all and Load more sit side by side in one row, not stacked. -->
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="10dp"
             android:orientation="horizontal">
 
             <Button
-                android:id="@+id/loadAll"
+                android:id="@+id/refreshNewest"
                 style="@style/Widget.Andsv.Button.Primary"
                 android:layout_width="0dp"
                 android:layout_height="48dp"
                 android:layout_weight="1"
-                android:text="@string/load_all_messages" />
+                android:text="@string/refresh_newest" />
 
             <Button
-                android:id="@+id/loadMore"
+                android:id="@+id/filtersToggle"
                 style="@style/Widget.Andsv.Button.Secondary"
-                android:layout_width="0dp"
+                android:layout_width="wrap_content"
                 android:layout_height="48dp"
                 android:layout_marginStart="8dp"
-                android:layout_weight="1"
-                android:text="@string/load_more_messages" />
+                android:paddingStart="20dp"
+                android:paddingEnd="20dp"
+                android:text="@string/filters" />
+        </LinearLayout>
+
+        <!-- Day, App, Load all and Load more: hidden until Filters is tapped,
+             so the conversation list keeps the screen. -->
+        <LinearLayout
+            android:id="@+id/filterPanel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/day_label"
+                        android:textColor="@color/muted"
+                        android:textSize="13sp" />
+
+                    <Spinner
+                        android:id="@+id/daySpinner"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="4dp"
+                        android:background="@drawable/search_bg"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/app_label"
+                        android:textColor="@color/muted"
+                        android:textSize="13sp" />
+
+                    <Spinner
+                        android:id="@+id/appSpinner"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="4dp"
+                        android:background="@drawable/search_bg"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp" />
+                </LinearLayout>
+            </LinearLayout>
+
+            <!-- Load all and Load more sit side by side in one row, not stacked. -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="12dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/loadAll"
+                    style="@style/Widget.Andsv.Button.Primary"
+                    android:layout_width="0dp"
+                    android:layout_height="48dp"
+                    android:layout_weight="1"
+                    android:text="@string/load_all_messages" />
+
+                <Button
+                    android:id="@+id/loadMore"
+                    style="@style/Widget.Andsv.Button.Secondary"
+                    android:layout_width="0dp"
+                    android:layout_height="48dp"
+                    android:layout_marginStart="8dp"
+                    android:layout_weight="1"
+                    android:text="@string/load_more_messages" />
+            </LinearLayout>
         </LinearLayout>
 
         <ProgressBar
@@ -162,7 +202,8 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
             android:textColor="@color/muted"
-            android:textSize="13sp" />
+            android:textSize="13sp"
+            android:visibility="gone" />
 
         <Button
             android:id="@+id/stopLoading"
@@ -172,18 +213,6 @@
             android:layout_marginTop="6dp"
             android:text="@string/stop_loading"
             android:visibility="gone" />
-
-        <!-- Refresh newest: fetch the newest messages from the server and show
-             them here. Pulling the list down does the same thing. This used to
-             live only in Menu → Storage &amp; sync, so from this tab there was
-             no way at all to get the newest messages without leaving the tab. -->
-        <Button
-            android:id="@+id/refreshNewest"
-            style="@style/Widget.Andsv.Button.Secondary"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:layout_marginTop="6dp"
-            android:text="@string/refresh_newest" />
     </LinearLayout>
 
     <androidx.swiperefreshlayout.widget.SwipeRefreshLayout

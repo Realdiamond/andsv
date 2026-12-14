@@ -40,7 +40,14 @@ import java.time.format.DateTimeFormatter
  * "Sync new" and "Erase saved copy" live in the Menu tab now, not at the bottom of
  * this screen — but this tab still has its own way to get the newest messages:
  * a "Refresh newest" button and pull-down-to-refresh on the list, and opening
- * the tab fetches the newest messages by itself, like the web dashboard does.
+ * the tab catches up by itself, like the web dashboard does. Refresh newest is a
+ * catch-up walk: it loads from where the saved copy stopped all the way to the
+ * newest message, however many that takes, instead of jumping to the newest page
+ * and leaving a hole in between.
+ *
+ * The header is slim so the conversation list gets the screen: search and Refresh
+ * newest stay visible, and Day, App, Load all and Load more hide behind the
+ * Filters button until tapped.
  *
  * The conversation list is paged 500 at a time with "Load more conversations":
  * there used to be a hard cap of 500 with no way past it, so a conversation
@@ -147,6 +154,7 @@ class ChatsActivity : AppCompatActivity() {
         binding.loadAll.setOnClickListener { loadAll() }
         binding.stopLoading.setOnClickListener { stopLoading() }
         binding.refreshNewest.setOnClickListener { refreshNewest() }
+        binding.filtersToggle.setOnClickListener { toggleFilters() }
         binding.swipeRefresh.setOnRefreshListener { refreshNewest() }
         binding.loadMoreConversations.setOnClickListener { loadMoreConversations() }
         DeviceNav.bindMenuButton(
@@ -182,6 +190,20 @@ class ChatsActivity : AppCompatActivity() {
         searchRunnable?.let { searchHandler.removeCallbacks(it) }
         db.close()
         super.onDestroy()
+    }
+
+    /** Show or hide the Day / App / Load panel behind the Filters button. */
+    private fun toggleFilters() {
+        val show = binding.filterPanel.visibility != View.VISIBLE
+        binding.filterPanel.visibility = if (show) View.VISIBLE else View.GONE
+        binding.filtersToggle.text =
+            getString(if (show) R.string.hide_filters else R.string.filters)
+    }
+
+    /** Show a progress or result line under the header buttons. */
+    private fun showProgress(text: String) {
+        binding.progress.visibility = View.VISIBLE
+        binding.progress.text = text
     }
 
     private fun setupDropdown(spinner: Spinner, labels: List<String>, onPick: (Int) -> Unit) {
@@ -296,33 +318,51 @@ class ChatsActivity : AppCompatActivity() {
     }
 
     /**
-     * Fetch the newest page from the server and show it here — the "Refresh
-     * newest" button and pull-down-to-refresh both run this, and so does
-     * entering the tab. This is the one fetch the Chats tab used to lack:
-     * refreshList() only re-reads what is already saved on the phone, so
-     * without this the newest messages never appeared until Menu → Sync new.
+     * Catch up to the newest messages — the "Refresh newest" button and
+     * pull-down-to-refresh both run this, and so does entering the tab. The
+     * walk loads page after page from the newest down to where the saved copy
+     * stopped, however many messages that takes, so nothing between the old
+     * copy and the newest message is skipped. Progress shows while it runs,
+     * and Stop cancels it; what already landed stays saved.
      */
     private fun refreshNewest() {
-        if (refreshJob?.isActive == true) return
+        if (refreshJob?.isActive == true || loadJob?.isActive == true) return
         binding.swipeRefresh.isRefreshing = true
-        binding.refreshNewest.isEnabled = false
+        setLoading(true)
+        showProgress(getString(R.string.loading_newest))
         refreshJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
-                sync.syncNew()
+                val result = sync.syncNew { newSaved, batches ->
+                    runOnUiThread {
+                        showProgress(
+                            getString(R.string.loading_newest_progress, newSaved, batches),
+                        )
+                    }
+                }
                 withContext(Dispatchers.Main) {
-                    binding.progress.text = getString(R.string.synced_new)
+                    if (result.error != null) {
+                        showProgress(getString(R.string.load_failed, result.error))
+                    } else {
+                        showProgress(getString(R.string.synced_new_count, result.newSaved))
+                    }
                     refreshList()
                     refreshAppDropdown()
                     refreshSavedLine()
                 }
+            } catch (e: CancellationException) {
+                withContext(Dispatchers.Main) {
+                    showProgress(getString(R.string.stopped_early, 0L))
+                    refreshList()
+                    refreshSavedLine()
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    binding.progress.text = getString(R.string.load_failed, e.message ?: "")
+                    showProgress(getString(R.string.load_failed, e.message ?: ""))
                 }
             } finally {
                 withContext(Dispatchers.Main) {
                     binding.swipeRefresh.isRefreshing = false
-                    binding.refreshNewest.isEnabled = true
+                    setLoading(false)
                 }
             }
         }
@@ -344,18 +384,20 @@ class ChatsActivity : AppCompatActivity() {
             try {
                 val result = sync.loadMore()
                 withContext(Dispatchers.Main) {
-                    binding.progress.text = if (result.endReached) {
-                        getString(R.string.end_of_list)
-                    } else {
-                        getString(R.string.loaded_total, result.loadedTotal)
-                    }
+                    showProgress(
+                        if (result.endReached) {
+                            getString(R.string.end_of_list)
+                        } else {
+                            getString(R.string.loaded_total, result.loadedTotal)
+                        },
+                    )
                     refreshList()
                     refreshAppDropdown()
                     refreshSavedLine()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    binding.progress.text = getString(R.string.load_failed, e.message ?: "")
+                    showProgress(getString(R.string.load_failed, e.message ?: ""))
                 }
             } finally {
                 withContext(Dispatchers.Main) { setLoading(false) }
@@ -371,8 +413,8 @@ class ChatsActivity : AppCompatActivity() {
                 val result = sync.loadAll(dayStartInstant()) { savedSoFar, batches, endReached ->
                     runOnUiThread {
                         val more = savedSoFar - startCount
-                        binding.progress.text = getString(R.string.loading_progress, more, batches)
-                        if (endReached) binding.progress.text = getString(R.string.end_of_list)
+                        showProgress(getString(R.string.loading_progress, more, batches))
+                        if (endReached) showProgress(getString(R.string.end_of_list))
                     }
                 }
                 withContext(Dispatchers.Main) {
@@ -384,20 +426,21 @@ class ChatsActivity : AppCompatActivity() {
                             getString(R.string.stopped_early, result.loadedTotal)
                         else -> binding.progress.text =
                             getString(R.string.loaded_total, result.loadedTotal)
-                    }
+                        },
+                    )
                     refreshList()
                     refreshAppDropdown()
                     refreshSavedLine()
                 }
             } catch (e: CancellationException) {
                 withContext(Dispatchers.Main) {
-                    binding.progress.text = getString(R.string.stopped_early, 0L)
+                    showProgress(getString(R.string.stopped_early, 0L))
                     refreshList()
                     refreshSavedLine()
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
-                    binding.progress.text = getString(R.string.load_failed, e.message ?: "")
+                    showProgress(getString(R.string.load_failed, e.message ?: ""))
                 }
             } finally {
                 withContext(Dispatchers.Main) { setLoading(false) }
@@ -407,13 +450,15 @@ class ChatsActivity : AppCompatActivity() {
 
     private fun stopLoading() {
         loadJob?.cancel()
+        refreshJob?.cancel()
     }
 
     private fun setLoading(loading: Boolean) {
         binding.loadMore.isEnabled = !loading
         binding.loadAll.isEnabled = !loading
+        binding.refreshNewest.isEnabled = !loading
         binding.stopLoading.visibility = if (loading) View.VISIBLE else View.GONE
         binding.loadProgress.visibility = if (loading) View.VISIBLE else View.GONE
-        if (loading) binding.progress.text = getString(R.string.loading)
+        if (loading) showProgress(getString(R.string.loading))
     }
 }

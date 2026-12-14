@@ -21,7 +21,7 @@ import android.database.sqlite.SQLiteOpenHelper
  * histories.
  */
 class LocalDb(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "andsv_parent.db", null, 2) {
+    SQLiteOpenHelper(context.applicationContext, "andsv_parent.db", null, 3) {
 
     companion object {
         /**
@@ -75,6 +75,8 @@ class LocalDb(context: Context) :
                 "source TEXT NOT NULL, " +
                 "next_before TEXT, " +
                 "next_before_id TEXT, " +
+                "head_before TEXT, " +
+                "head_before_id TEXT, " +
                 "done INTEGER NOT NULL DEFAULT 0, " +
                 "updated_at INTEGER NOT NULL, " +
                 "PRIMARY KEY (server, device_id, kind, source))",
@@ -114,6 +116,17 @@ class LocalDb(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        // Version 3 adds the catch-up boundary to sync_state: the newest event
+        // verified by the last completed "Refresh newest" walk, so the next
+        // walk knows where the already-verified copy begins and can stop
+        // there instead of leaving a hole. Existing rows keep a null
+        // boundary, which means the first walk after upgrading goes to the
+        // end of the list once, closing any hole the old one-page refresh
+        // left behind.
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE sync_state ADD COLUMN head_before TEXT")
+            db.execSQL("ALTER TABLE sync_state ADD COLUMN head_before_id TEXT")
+        }
         // Version 2 adds the watch_results cache; existing messages, sync state
         // and search words are kept exactly as they are.
         if (oldVersion < 2) {
@@ -174,6 +187,15 @@ class LocalDb(context: Context) :
         val nextBefore: String?,
         val nextBeforeId: String?,
         val done: Boolean,
+        /**
+         * Catch-up boundary: (capturedAt, id) of the newest event verified by
+         * the last completed "Refresh newest" walk or full load. Everything at
+         * or older than it was proven continuous then, so a later walk stops
+         * when it reaches a fully saved page that old. Null means no walk has
+         * completed yet, so the next one goes to the end of the list.
+         */
+        val headBefore: String? = null,
+        val headBeforeId: String? = null,
     )
 
     /** Insert a page of events. Re-sending the same event stores it once (INSERT OR IGNORE). */
@@ -515,6 +537,32 @@ class LocalDb(context: Context) :
     }
 
     /**
+     * The newest saved event of one kind + source — its captured time and id, or
+     * null when nothing is saved yet. The sync records it as the catch-up
+     * boundary after a full load, so the next "Refresh newest" knows where the
+     * verified copy begins.
+     */
+    fun newestSavedEvent(
+        server: String,
+        deviceId: String,
+        kind: String,
+        source: String,
+    ): Pair<String, String>? {
+        val db = readableDatabase
+        db.rawQuery(
+            "SELECT captured_at, id FROM events WHERE server = ? AND device_id = ? " +
+                "AND kind = ? AND source = ? ORDER BY captured_at DESC, id DESC LIMIT 1",
+            arrayOf(server, deviceId, kind, source),
+        ).use { c ->
+            return if (c.moveToFirst()) {
+                Pair(c.getString(0), c.getString(1))
+            } else {
+                null
+            }
+        }
+    }
+
+    /**
      * The oldest saved event of one kind + source — its captured time and id, or
      * null when nothing is saved yet. The sync uses it for its tail probe: if the
      * server still has events older than this one, a saved "done" cannot be true.
@@ -700,7 +748,7 @@ class LocalDb(context: Context) :
     fun getSyncState(server: String, deviceId: String, kind: String, source: String): SyncState? {
         val db = readableDatabase
         db.rawQuery(
-            "SELECT next_before, next_before_id, done FROM sync_state " +
+            "SELECT next_before, next_before_id, done, head_before, head_before_id FROM sync_state " +
                 "WHERE server = ? AND device_id = ? AND kind = ? AND source = ?",
             arrayOf(server, deviceId, kind, source),
         ).use { c ->
@@ -709,6 +757,8 @@ class LocalDb(context: Context) :
                 nextBefore = if (c.isNull(0)) null else c.getString(0),
                 nextBeforeId = if (c.isNull(1)) null else c.getString(1),
                 done = c.getInt(2) != 0,
+                headBefore = if (c.isNull(3)) null else c.getString(3),
+                headBeforeId = if (c.isNull(4)) null else c.getString(4),
             )
         }
     }
@@ -728,6 +778,8 @@ class LocalDb(context: Context) :
             put("source", source)
             put("next_before", state.nextBefore)
             put("next_before_id", state.nextBeforeId)
+            put("head_before", state.headBefore)
+            put("head_before_id", state.headBeforeId)
             put("done", if (state.done) 1 else 0)
             put("updated_at", System.currentTimeMillis())
         }
