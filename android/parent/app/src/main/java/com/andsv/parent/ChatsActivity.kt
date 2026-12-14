@@ -418,14 +418,13 @@ class ChatsActivity : AppCompatActivity() {
                     }
                 }
                 withContext(Dispatchers.Main) {
-                    when {
-                        result.error != null -> binding.progress.text =
-                            getString(R.string.load_failed, result.error)
-                        result.endReached -> binding.progress.text = getString(R.string.end_of_list)
-                        result.stoppedEarly -> binding.progress.text =
-                            getString(R.string.stopped_early, result.loadedTotal)
-                        else -> binding.progress.text =
-                            getString(R.string.loaded_total, result.loadedTotal)
+                    showProgress(
+                        when {
+                            result.error != null -> getString(R.string.load_failed, result.error)
+                            result.endReached -> getString(R.string.end_of_list)
+                            result.stoppedEarly ->
+                                getString(R.string.stopped_early, result.loadedTotal)
+                            else -> getString(R.string.loaded_total, result.loadedTotal)
                         },
                     )
                     refreshList()
