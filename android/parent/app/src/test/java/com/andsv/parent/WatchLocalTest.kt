@@ -159,7 +159,8 @@ class WatchLocalTest {
         )
         assertFalse(state.current)
         assertEquals("3 days 2 hours", Freshness.describe(state.behindBy!!))
-        assertEquals("24 hours", Freshness.describe(Duration.ofHours(24)))
+        assertEquals("1 day", Freshness.describe(Duration.ofHours(24)))
+        assertEquals("1 day 2 hours", Freshness.describe(Duration.ofHours(26)))
         assertEquals("45 minutes", Freshness.describe(Duration.ofMinutes(45)))
     }
 
