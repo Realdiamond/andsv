@@ -15,6 +15,7 @@ export interface WatchMatch {
   kind: "message" | "call";
   term?: string;
   direction?: string;
+  source?: string;
   text?: string;
   number?: string;
   name?: string;
@@ -64,6 +65,7 @@ interface EventRow {
   id: string;
   kind: string;
   captured_at: string;
+  source?: string;
   payload: string;
   encrypted: number;
 }
@@ -145,7 +147,7 @@ export function registerWatchRoutes(app: FastifyInstance): void {
     // Scan the most recent messages/calls. Capped so a huge history can't make one request unbounded.
     const rows = db
       .prepare(
-        `SELECT id, kind, captured_at, payload, encrypted FROM events
+        `SELECT id, kind, captured_at, source, payload, encrypted FROM events
            WHERE device_id = ? AND kind IN ('message','call')
            ORDER BY captured_at DESC LIMIT 5000`,
       )
@@ -178,6 +180,8 @@ export function registerWatchRoutes(app: FastifyInstance): void {
         capturedAt: r.captured_at,
         kind: r.kind as "message" | "call",
         term: matched,
+        // Where it came from, so the dashboard and app can label it (chat vs alert).
+        source: typeof r.source === "string" ? r.source : undefined,
         direction: typeof payload.direction === "string" ? payload.direction : undefined,
         text: typeof payload.text === "string" ? payload.text : undefined,
         number: typeof payload.number === "string" ? payload.number : undefined,

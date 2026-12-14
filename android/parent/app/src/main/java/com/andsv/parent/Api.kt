@@ -78,6 +78,8 @@ data class WatchMatch(
     val number: String?,
     val name: String?,
     val app: String?,
+    /** "in" or "out" for messages and calls, like the web bubbles show. */
+    val direction: String? = null,
 )
 
 data class WatchGroup(
@@ -531,6 +533,7 @@ class Api(private val baseUrl: String, private val token: String? = null) {
                                 number = m.optStringOrNull("number"),
                                 name = m.optStringOrNull("name"),
                                 app = m.optStringOrNull("app"),
+                                direction = m.optStringOrNull("direction"),
                             )
                         }
                     } ?: emptyList()

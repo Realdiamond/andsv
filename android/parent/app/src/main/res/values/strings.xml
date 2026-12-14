@@ -220,6 +220,11 @@
     <string name="watch_no_text">No text</string>
     <string name="watch_saved_at">Saved on this phone: %1$s</string>
     <string name="watch_updated">Updated from the server just now.</string>
+    <string name="watch_summary_all">All terms — %1$d matches</string>
+    <string name="watch_summary_term">“%1$s” — %2$d matches</string>
+    <string name="watch_summary_day">%1$s %2$s</string>
+    <string name="no_matches_day">Nothing matched %1$s. Try another day.</string>
+    <string name="all_days">All days</string>
 
     <!-- Diagnostics page -->
     <string name="diagnostics_title">Diagnostics</string>
