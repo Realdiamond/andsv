@@ -197,6 +197,16 @@ class LocalDb(context: Context) :
 
     override fun onOpen(db: SQLiteDatabase) {
         super.onOpen(db)
+        // Readers and writers must not lock each other out: a watchlist scan
+        // writing matches must never stall chats loading, and the other way
+        // round. WAL lets reads continue during a write, and the busy
+        // timeout makes a writer wait its turn instead of failing.
+        try {
+            db.execSQL("PRAGMA journal_mode=WAL")
+            db.execSQL("PRAGMA busy_timeout=10000")
+        } catch (e: Exception) {
+            // Older SQLite without WAL still works, just with more locking.
+        }
         // onCreate only runs for a fresh database; re-detect the FTS table on every open
         // so an existing copy keeps using it instead of silently falling back to LIKE.
         ftsAvailable = try {
@@ -1066,6 +1076,51 @@ class LocalDb(context: Context) :
             }
             return out
         }
+    }
+
+
+    /**
+     * Scan the saved copy for one keyword in a single database statement:
+     * every saved message not yet checked for this keyword whose text,
+     * sender, conversation or app contains it, case-insensitively, even
+     * inside a word — the same rule the server uses. Doing it inside
+     * SQLite is what makes searching half a million messages fast; reading
+     * them row by row in app code is not. Returns new matches saved.
+     */
+    fun scanWatchTerm(server: String, deviceId: String, term: String): Long {
+        val db = writableDatabase
+        val before = countWatchMatches(server, deviceId, term)
+        val afterRowId = watchScanRowId(server, deviceId, term)
+        db.beginTransaction()
+        try {
+            db.execSQL(
+                "INSERT OR IGNORE INTO watch_matches " +
+                    "(server, device_id, term, event_id, kind, source, app, conversation, " +
+                    "sender, text, number, name, direction, captured_at) " +
+                    "SELECT server, device_id, ?, id, kind, source, app, conversation, " +
+                    "sender, text, NULL, NULL, direction, captured_at FROM events " +
+                    "WHERE server = ? AND device_id = ? AND kind = 'message' AND rowid > ? " +
+                    "AND (instr(lower(coalesce(text, '')), lower(?)) > 0 " +
+                    "OR instr(lower(coalesce(sender, '')), lower(?)) > 0 " +
+                    "OR instr(lower(coalesce(conversation, '')), lower(?)) > 0 " +
+                    "OR instr(lower(coalesce(app, '')), lower(?)) > 0)",
+                arrayOf(
+                    term, server, deviceId, afterRowId.toString(),
+                    term, term, term, term,
+                ),
+            )
+            db.execSQL(
+                "INSERT OR REPLACE INTO watch_scan " +
+                    "(server, device_id, term, scanned_rowid) VALUES (?, ?, ?, " +
+                    "coalesce((SELECT MAX(rowid) FROM events " +
+                    "WHERE server = ? AND device_id = ? AND kind = 'message'), 0))",
+                arrayOf(server, deviceId, term, server, deviceId),
+            )
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return countWatchMatches(server, deviceId, term) - before
     }
 
     fun searchWordFor(server: String, deviceId: String, app: String): String {

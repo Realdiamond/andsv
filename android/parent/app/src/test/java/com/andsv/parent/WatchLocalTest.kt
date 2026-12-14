@@ -174,4 +174,23 @@ class WatchLocalTest {
         assertTrue(state.neverSynced)
         assertFalse(state.current)
     }
+
+    @Test
+    fun scanHandlesABigSavedCopy() {
+        // The phone copy can hold half a million messages. The scan must
+        // find matches anywhere in it, oldest included, in one pass.
+        val events = (1..20_000).map { i ->
+            event(
+                id = "m$i",
+                text = if (i == 1 || i == 20_000) "the money is here" else "ordinary chat $i",
+                capturedAt = "2026-12-10T10:00:00Z",
+            )
+        }
+        events.chunked(1000).forEach { db.upsertEvents(it) }
+        val added = WatchLocal.scan(db, "aws", "device-g", listOf("money"))
+        assertEquals(2L, added)
+        assertEquals(2L, db.countWatchMatches("aws", "device-g", "money"))
+        // Second scan checks nothing new and adds nothing.
+        assertEquals(0L, WatchLocal.scan(db, "aws", "device-g", listOf("money")))
+    }
 }

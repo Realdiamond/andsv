@@ -27,8 +27,9 @@ import kotlinx.coroutines.withContext
 /**
  * One watchlist search on its own page, arranged like the web dashboard:
  * tap a keyword (or "All matches") in the Watchlist and this page shows
- * what matched it, with the same Day filter the web has — All days, then
- * every day that has a match, starting on today — then the match count,
+ * what matched it, with the same Day filter the web has — All days first
+ * and chosen by default, then today, yesterday and every day that has a
+ * match — then the match count,
  * then the matches grouped by chat or contact, the keyword highlighted,
  * each labelled Chat, Alert or Call with its time.
  *
@@ -55,9 +56,11 @@ class WatchlistResultsActivity : AppCompatActivity() {
     /** The latest matches, unfiltered. The Day filter picks from these. */
     private var matches: WatchMatches? = null
 
-    /** Day choices: null means All days, otherwise that one day. */
-    private var dayChoices: List<LocalDate?> = listOf(null, LocalDate.now())
-    private var dayIndex: Int = 1
+    /** Day choices: null means All days, otherwise that one day. All days
+     * is the default; the parent picks a day only if they want one. */
+    private var dayChoices: List<LocalDate?> =
+        listOf(null, LocalDate.now(), LocalDate.now().minusDays(1))
+    private var dayIndex: Int = 0
     private var spinnerReady: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -172,13 +175,14 @@ class WatchlistResultsActivity : AppCompatActivity() {
         val chosen = dayChoices.getOrNull(dayIndex)
         val days = sortedSetOf<LocalDate>(compareByDescending { it })
         days.add(LocalDate.now())
+        days.add(LocalDate.now().minusDays(1))
         for (group in newMatches.groups) {
             for (match in group.matches) {
                 dayOf(match)?.let { days.add(it) }
             }
         }
         dayChoices = listOf(null) + days.toList()
-        dayIndex = dayChoices.indexOf(chosen).takeIf { it >= 0 } ?: 1
+        dayIndex = dayChoices.indexOf(chosen).takeIf { it >= 0 } ?: 0
         setupDaySpinner()
         render()
     }

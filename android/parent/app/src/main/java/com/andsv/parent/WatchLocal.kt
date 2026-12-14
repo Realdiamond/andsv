@@ -37,8 +37,6 @@ data class LocalWatchMatch(
  */
 object WatchLocal {
 
-    private const val SCAN_BATCH = 2000
-
     /** Does this saved message match the keyword? Same rule as the server. */
     fun matches(event: LocalDb.StoredEvent, term: String): Boolean {
         val needle = term.trim().lowercase()
@@ -62,47 +60,12 @@ object WatchLocal {
         onProgress: (checked: Long, added: Long) -> Unit = { _, _ -> },
     ): Long {
         var added = 0L
-        var checked = 0L
-        for (term in terms) {
-            var afterRowId = db.watchScanRowId(server, deviceId, term)
-            while (true) {
-                val batch = db.messageEventsAfterRowId(
-                    server, deviceId, afterRowId, SCAN_BATCH,
-                )
-                if (batch.isEmpty()) break
-                val found = batch.mapNotNull { (_, event) ->
-                    if (!matches(event, term)) {
-                        null
-                    } else {
-                        LocalWatchMatch(
-                            term = term,
-                            eventId = event.id,
-                            kind = event.kind,
-                            source = event.source,
-                            app = event.app,
-                            conversation = event.conversation,
-                            sender = event.sender,
-                            text = event.text,
-                            number = null,
-                            name = null,
-                            direction = event.direction,
-                            capturedAt = event.capturedAt,
-                        )
-                    }
-                }
-                if (found.isNotEmpty()) {
-                    db.insertWatchMatches(server, deviceId, found)
-                    added += found.size
-                }
-                checked += batch.size
-                afterRowId = batch.last().first
-                db.putWatchScan(server, deviceId, term, afterRowId)
-                onProgress(checked, added)
-                if (batch.size < SCAN_BATCH) break
-            }
-            // Remember the keyword even when nothing was scanned, so the
-            // phone knows it is being watched.
-            db.putWatchScan(server, deviceId, term, afterRowId)
+        for ((index, term) in terms.withIndex()) {
+            // One database statement per keyword, however many messages are
+            // saved. Only messages saved since this keyword last scanned
+            // are checked, so repeat scans are near-instant.
+            added += db.scanWatchTerm(server, deviceId, term)
+            onProgress((index + 1).toLong(), added)
         }
         return added
     }
