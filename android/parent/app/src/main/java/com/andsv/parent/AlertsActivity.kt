@@ -13,6 +13,7 @@ import com.andsv.parent.databinding.ActivityAlertsBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -78,12 +79,15 @@ class AlertsActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
+                binding.clearSearch.visibility =
+                    if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
                 searchRunnable?.let { searchHandler.removeCallbacks(it) }
                 searchRunnable = Runnable { refreshList() }
                 searchHandler.postDelayed(searchRunnable!!, 300)
             }
         })
 
+        binding.clearSearch.setOnClickListener { binding.search.setText("") }
         binding.loadMore.setOnClickListener { loadMore() }
         binding.loadAll.setOnClickListener { loadAll() }
         binding.stopLoading.setOnClickListener { stopLoading() }
@@ -172,7 +176,7 @@ class AlertsActivity : AppCompatActivity() {
 
     private fun loadMore() {
         setLoading(true)
-        lifecycleScope.launch(Dispatchers.IO) {
+        loadJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val result = sync.loadMore()
                 withContext(Dispatchers.Main) {
@@ -184,12 +188,18 @@ class AlertsActivity : AppCompatActivity() {
                     refreshList()
                     refreshSavedLine()
                 }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    binding.progress.text = getString(R.string.stopped_early, 0L)
+                    refreshList()
+                    refreshSavedLine()
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     binding.progress.text = getString(R.string.load_failed, e.message ?: "")
                 }
             } finally {
-                withContext(Dispatchers.Main) { setLoading(false) }
+                withContext(NonCancellable + Dispatchers.Main) { setLoading(false) }
             }
         }
     }
@@ -220,7 +230,10 @@ class AlertsActivity : AppCompatActivity() {
                     refreshSavedLine()
                 }
             } catch (e: CancellationException) {
-                withContext(Dispatchers.Main) {
+                // NonCancellable: without it, pressing Stop cancels this
+                // cleanup too, and the progress stays on screen looking
+                // like the load never stopped.
+                withContext(NonCancellable + Dispatchers.Main) {
                     binding.progress.text = getString(R.string.stopped_early, 0L)
                     refreshList()
                     refreshSavedLine()
@@ -230,7 +243,7 @@ class AlertsActivity : AppCompatActivity() {
                     binding.progress.text = getString(R.string.load_failed, e.message ?: "")
                 }
             } finally {
-                withContext(Dispatchers.Main) { setLoading(false) }
+                withContext(NonCancellable + Dispatchers.Main) { setLoading(false) }
             }
         }
     }

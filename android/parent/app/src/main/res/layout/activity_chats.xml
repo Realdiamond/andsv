@@ -55,20 +55,40 @@
             </LinearLayout>
         </LinearLayout>
 
-        <EditText
-            android:id="@+id/search"
+        <!-- Search with an X inside the box: one tap clears the search
+             instead of deleting it letter by letter on the keyboard. -->
+        <FrameLayout
             android:layout_width="match_parent"
             android:layout_height="48dp"
-            android:layout_marginTop="10dp"
-            android:background="@drawable/search_bg"
-            android:hint="@string/search_chats_hint"
-            android:inputType="text"
-            android:maxLines="1"
-            android:paddingStart="18dp"
-            android:paddingEnd="18dp"
-            android:textColor="@color/ink"
-            android:textColorHint="@color/faint"
-            android:textSize="15sp" />
+            android:layout_marginTop="10dp">
+
+            <EditText
+                android:id="@+id/search"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:background="@drawable/search_bg"
+                android:hint="@string/search_chats_hint"
+                android:inputType="text"
+                android:maxLines="1"
+                android:paddingStart="18dp"
+                android:paddingEnd="52dp"
+                android:textColor="@color/ink"
+                android:textColorHint="@color/faint"
+                android:textSize="15sp" />
+
+            <TextView
+                android:id="@+id/clearSearch"
+                android:layout_width="48dp"
+                android:layout_height="match_parent"
+                android:layout_gravity="end|center_vertical"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="@string/clear"
+                android:gravity="center"
+                android:text="✕"
+                android:textColor="@color/muted"
+                android:textSize="18sp"
+                android:visibility="gone" />
+        </FrameLayout>
 
         <!-- Refresh newest catches up from where the saved copy stopped to the
              newest message, however many that takes. Pulling the list down

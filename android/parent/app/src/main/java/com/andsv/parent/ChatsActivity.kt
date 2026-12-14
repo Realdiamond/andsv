@@ -17,6 +17,7 @@ import com.andsv.parent.databinding.ActivityChatsBinding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.Instant
@@ -139,6 +140,8 @@ class ChatsActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
+                binding.clearSearch.visibility =
+                    if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
                 if (settingSearchText) return
                 searchRunnable?.let { searchHandler.removeCallbacks(it) }
                 val query = s?.toString() ?: ""
@@ -150,6 +153,7 @@ class ChatsActivity : AppCompatActivity() {
             }
         })
 
+        binding.clearSearch.setOnClickListener { binding.search.setText("") }
         binding.loadMore.setOnClickListener { loadMore() }
         binding.loadAll.setOnClickListener { loadAll() }
         binding.stopLoading.setOnClickListener { stopLoading() }
@@ -350,7 +354,7 @@ class ChatsActivity : AppCompatActivity() {
                     refreshSavedLine()
                 }
             } catch (e: CancellationException) {
-                withContext(Dispatchers.Main) {
+                withContext(NonCancellable + Dispatchers.Main) {
                     showProgress(getString(R.string.stopped_early, 0L))
                     refreshList()
                     refreshSavedLine()
@@ -360,7 +364,10 @@ class ChatsActivity : AppCompatActivity() {
                     showProgress(getString(R.string.load_failed, e.message ?: ""))
                 }
             } finally {
-                withContext(Dispatchers.Main) {
+                // NonCancellable: without it, pressing Stop cancels this
+                // cleanup too, and the spinner and progress stay on screen
+                // looking like the load never stopped.
+                withContext(NonCancellable + Dispatchers.Main) {
                     binding.swipeRefresh.isRefreshing = false
                     setLoading(false)
                 }
@@ -380,7 +387,7 @@ class ChatsActivity : AppCompatActivity() {
 
     private fun loadMore() {
         setLoading(true)
-        lifecycleScope.launch(Dispatchers.IO) {
+        loadJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
                 val result = sync.loadMore()
                 withContext(Dispatchers.Main) {
@@ -395,12 +402,18 @@ class ChatsActivity : AppCompatActivity() {
                     refreshAppDropdown()
                     refreshSavedLine()
                 }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable + Dispatchers.Main) {
+                    showProgress(getString(R.string.stopped_early, 0L))
+                    refreshList()
+                    refreshSavedLine()
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     showProgress(getString(R.string.load_failed, e.message ?: ""))
                 }
             } finally {
-                withContext(Dispatchers.Main) { setLoading(false) }
+                withContext(NonCancellable + Dispatchers.Main) { setLoading(false) }
             }
         }
     }
@@ -432,7 +445,7 @@ class ChatsActivity : AppCompatActivity() {
                     refreshSavedLine()
                 }
             } catch (e: CancellationException) {
-                withContext(Dispatchers.Main) {
+                withContext(NonCancellable + Dispatchers.Main) {
                     showProgress(getString(R.string.stopped_early, 0L))
                     refreshList()
                     refreshSavedLine()
@@ -442,7 +455,7 @@ class ChatsActivity : AppCompatActivity() {
                     showProgress(getString(R.string.load_failed, e.message ?: ""))
                 }
             } finally {
-                withContext(Dispatchers.Main) { setLoading(false) }
+                withContext(NonCancellable + Dispatchers.Main) { setLoading(false) }
             }
         }
     }

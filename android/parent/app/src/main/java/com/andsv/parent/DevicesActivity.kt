@@ -71,10 +71,13 @@ class DevicesActivity : AppCompatActivity() {
             intent.putExtra(PinLockActivity.EXTRA_MODE, PinLockActivity.MODE_CHANGE)
             changePin.launch(intent)
         }
+        binding.clearSearch.setOnClickListener { binding.search.setText("") }
         binding.search.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(s: Editable?) {
+                binding.clearSearch.visibility =
+                    if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
                 query = s?.toString()?.trim().orEmpty()
                 renderList()
             }
