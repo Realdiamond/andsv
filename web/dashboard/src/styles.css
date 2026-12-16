@@ -2826,3 +2826,19 @@ select:focus {
 .server-select-wrap { display: flex; flex-direction: column; gap: 8px; }
 .auth-card .server-select-wrap { margin-bottom: 12px; }
 .server-url { word-break: break-all; max-width: none; }
+
+/* Fold/unfold arrow at the right of a panel head (Zone activity). */
+.panel-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 999px;
+  border: 1px solid var(--border, rgba(0, 0, 0, 0.12));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  flex: none;
+}

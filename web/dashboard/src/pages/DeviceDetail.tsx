@@ -26,7 +26,9 @@ import {
   X,
   Sun,
   ChevronLeft,
+  ChevronDown,
   ChevronRight,
+  ChevronUp,
   ListChecks,
   Check,
   Eye,
@@ -817,6 +819,8 @@ export function DeviceDetail() {
   // Location map day filter: one single day (not from-this-day-onwards),
   // so Today shows only today's route on the map. "all" = every day.
   const [locDay, setLocDay] = useState<string>("all");
+  // Zone activity list can be long; the parent can fold it away.
+  const [zoneActivityOpen, setZoneActivityOpen] = useState(true);
   // Keep the active tab in the URL so a reload stays on the same tab instead of jumping to Today.
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get("tab");
@@ -2984,9 +2988,20 @@ export function DeviceDetail() {
                 <div className="panel-head">
                   <HistoryIcon size={18} />
                   <h2>Zone activity</h2>
-                  <DaySelect value={dayFilter} onChange={setDayFilter} days={dayOptions} />
+                  {zoneActivityOpen && (
+                    <DaySelect value={dayFilter} onChange={setDayFilter} days={dayOptions} />
+                  )}
+                  <button
+                    className="panel-toggle"
+                    onClick={() => setZoneActivityOpen((v) => !v)}
+                    aria-expanded={zoneActivityOpen}
+                    aria-label={zoneActivityOpen ? "Close zone activity" : "Open zone activity"}
+                    title={zoneActivityOpen ? "Close" : "Open"}
+                  >
+                    {zoneActivityOpen ? <ChevronUp size={20} /> : <ChevronDown size={20} />}
+                  </button>
                 </div>
-                {(() => {
+                {zoneActivityOpen && (() => {
                   const list = crossings.filter((x) => onDay(x.capturedAt));
                   if (list.length === 0) {
                     return <p className="panel-empty">No enter/leave since the chosen day.</p>;
