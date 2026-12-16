@@ -71,6 +71,10 @@ import {
   type DeviceSnapshot,
 } from "../cache.ts";
 import { LocationMap, type Point, type Zone } from "../components/LocationMap.tsx";
+import {
+  filterPointsByDay,
+  locationDayOptions,
+} from "../lib/locationDay.ts";
 import { LiveScreen } from "../components/LiveScreen.tsx";
 import { Watchlist } from "../components/Watchlist.tsx";
 import { Media } from "../components/Media.tsx";
@@ -810,6 +814,9 @@ export function DeviceDetail() {
   // is only an option when something was captured today, which would otherwise leave the control
   // showing "All days" while secretly filtering to an empty today.
   const [dayFilter, setDayFilter] = useState<string>("all");
+  // Location map day filter: one single day (not from-this-day-onwards),
+  // so Today shows only today's route on the map. "all" = every day.
+  const [locDay, setLocDay] = useState<string>("all");
   // Keep the active tab in the URL so a reload stays on the same tab instead of jumping to Today.
   const [searchParams, setSearchParams] = useSearchParams();
   const rawTab = searchParams.get("tab");
@@ -1550,6 +1557,17 @@ export function DeviceDetail() {
     [events],
   );
   const latest = events[0];
+  const locDayOptions = useMemo(() => locationDayOptions(points), [points]);
+  const mapPoints = useMemo(
+    () => filterPointsByDay(points, locDay),
+    [points, locDay],
+  );
+  const historyEvents = useMemo(
+    () => filterPointsByDay(events, locDay),
+    [events, locDay],
+  );
+  const locDayLabel =
+    locDayOptions.find((o) => o.value === locDay)?.label ?? "All days";
 
   const conversations = useMemo(() => {
     const base = buildConversations(chatMsgs);
@@ -2824,6 +2842,20 @@ export function DeviceDetail() {
                 <div className="panel-head">
                   <MapPin size={18} />
                   <h2>Location</h2>
+                  <label className="day-select">
+                    <span className="day-select-label">Day</span>
+                    <select
+                      value={locDay}
+                      onChange={(e) => setLocDay(e.target.value)}
+                      aria-label="Filter location by day"
+                    >
+                      {locDayOptions.map((o) => (
+                        <option key={o.value} value={o.value}>
+                          {o.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
                 </div>
                 {latest ? (
                   <div data-testid="latest-loc">
@@ -2848,8 +2880,15 @@ export function DeviceDetail() {
                 ) : (
                   <p className="panel-empty">No location reported yet.</p>
                 )}
+                {locDay !== "all" && (
+                  <p className="muted loc-meta" role="status">
+                    {mapPoints.length === 0
+                      ? `No location recorded on ${locDayLabel}.`
+                      : `Showing ${mapPoints.length} location point${mapPoints.length === 1 ? "" : "s"} on ${locDayLabel}. Tap anywhere on the line to check that spot in Google Maps.`}
+                  </p>
+                )}
                 <LocationMap
-                  points={points}
+                  points={mapPoints}
                   zones={mapZones}
                   placingRadius={placing ? zoneRadius : null}
                   pendingCenter={pendingCenter}
@@ -2975,11 +3014,15 @@ export function DeviceDetail() {
                   <HistoryIcon size={18} />
                   <h2>Location history</h2>
                 </div>
-                {events.length === 0 ? (
-                  <p className="panel-empty">Nothing yet.</p>
+                {historyEvents.length === 0 ? (
+                  <p className="panel-empty">
+                    {events.length === 0
+                      ? "Nothing yet."
+                      : `No location recorded on ${locDayLabel}.`}
+                  </p>
                 ) : (
                   <ul className="history-list" data-testid="loc-history">
-                    {events.map((e) => (
+                    {historyEvents.map((e) => (
                       <li key={e.id} className="loc-hist-row">
                         <button
                           className="loc-hist-main"

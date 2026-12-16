@@ -4,6 +4,30 @@ import L from "leaflet";
 import markerIcon from "leaflet/dist/images/marker-icon.png";
 import markerIcon2x from "leaflet/dist/images/marker-icon-2x.png";
 import markerShadow from "leaflet/dist/images/marker-shadow.png";
+import { nearestPoint } from "../lib/locationDay";
+
+function escapeHtml(text: string): string {
+  return text
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+/**
+ * The popup for a tapped spot on the trail, like a Google Maps pin: where
+ * it is, when the phone was recorded nearest there, and a button that
+ * opens that exact location in Google Maps.
+ */
+function trailPopup(point: Point, lat: number, lon: number): string {
+  const when = new Date(point.capturedAt).toLocaleString();
+  const title = point.place ? `<b>${escapeHtml(point.place)}</b><br>` : "";
+  const maps = `https://www.google.com/maps/search/?api=1&query=${lat},${lon}`;
+  return (
+    `${title}${when}<br>${lat.toFixed(5)}, ${lon.toFixed(5)}<br>` +
+    `<a class="maps-link" href="${maps}" target="_blank" rel="noreferrer">Open in Google Maps</a>`
+  );
+}
 
 const icon = L.icon({
   iconUrl: markerIcon,
@@ -126,8 +150,44 @@ export function LocationMap({
 
     const latlngs = points.map((p) => [p.lat, p.lon] as [number, number]);
     const route = getComputedStyle(document.documentElement).getPropertyValue("--primary").trim() || "#0b6b57";
-    // The trail, newest → oldest.
+    // The trail, newest → oldest. Tapping anywhere on the line opens a
+    // popup at that spot with an Open in Google Maps button; a wide
+    // invisible line over it makes the tap easy to land. While placing a
+    // safe zone, taps place the zone instead.
     L.polyline(latlngs, { color: route, weight: 4, opacity: 0.75 }).addTo(layer);
+    const openTrailPopup = (e: L.LeafletMouseEvent) => {
+      if (placingRef.current) return;
+      L.DomEvent.stopPropagation(e.originalEvent);
+      const near = nearestPoint(points, e.latlng.lat, e.latlng.lng);
+      if (!near) return;
+      L.popup()
+        .setLatLng(e.latlng)
+        .setContent(trailPopup(near, e.latlng.lat, e.latlng.lng))
+        .openOn(map);
+    };
+    L.polyline(latlngs, { color: route, weight: 22, opacity: 0 })
+      .addTo(layer)
+      .on("click", openTrailPopup);
+    // A tick for every recorded point on the trail, each tappable the
+    // same way. The latest point gets the pin marker below instead.
+    for (const point of points.slice(1)) {
+      L.circleMarker([point.lat, point.lon], {
+        radius: 4,
+        color: route,
+        weight: 2,
+        fillColor: "#fff",
+        fillOpacity: 1,
+      })
+        .addTo(layer)
+        .on("click", (e: L.LeafletMouseEvent) => {
+          if (placingRef.current) return;
+          L.DomEvent.stopPropagation(e.originalEvent);
+          L.popup()
+            .setLatLng([point.lat, point.lon])
+            .setContent(trailPopup(point, point.lat, point.lon))
+            .openOn(map);
+        });
+    }
 
     const latest = points[0];
     // Accuracy radius around the latest fix, so "within N m" is visible on the map.
@@ -152,13 +212,19 @@ export function LocationMap({
         fillOpacity: 1,
       })
         .addTo(layer)
-        .bindPopup(`Earliest here: ${new Date(start.capturedAt).toLocaleString()}`);
+        .bindPopup(`Earliest here<br>${trailPopup(start, start.lat, start.lon)}`);
     }
 
-    const when = new Date(latest.capturedAt).toLocaleString();
-    const popup = latest.place ? `<b>${latest.place}</b><br>${when}` : `Latest fix: ${when}`;
-    L.marker([latest.lat, latest.lon], { icon }).addTo(layer).bindPopup(popup);
-    map.setView([latest.lat, latest.lon], 15);
+    L.marker([latest.lat, latest.lon], { icon })
+      .addTo(layer)
+      .bindPopup(trailPopup(latest, latest.lat, latest.lon));
+    // Show the whole trail in view (one day's route, when filtered), so
+    // the direction of travel is visible at a glance.
+    if (points.length > 1) {
+      map.fitBounds(L.latLngBounds(latlngs), { padding: [30, 30] });
+    } else {
+      map.setView([latest.lat, latest.lon], 15);
+    }
   }, [points]);
 
   // Pan/zoom to a point the parent asked to focus (e.g. a clicked history row).
