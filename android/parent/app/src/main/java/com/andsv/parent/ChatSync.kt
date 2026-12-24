@@ -106,7 +106,7 @@ class ChatSync(
 
     private fun isTransient(e: Exception): Boolean {
         val msg = e.message ?: ""
-        val code = Regex("server_error_(\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull()
+        val code = Regex("server_error_([0-9]+)").find(msg)?.groupValues?.get(1)?.toIntOrNull()
         if (code != null) return code >= 500 || code == 408 || code == 429
         // Timeouts and network drops surface as IOExceptions without a code.
         return e is java.io.IOException
