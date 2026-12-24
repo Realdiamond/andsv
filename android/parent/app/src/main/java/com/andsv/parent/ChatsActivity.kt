@@ -226,6 +226,17 @@ class ChatsActivity : AppCompatActivity() {
     private fun currentApp(): String? = appValues.getOrNull(appIndex)
 
     /**
+     * The loader for the current filter: All apps loads every chat message;
+     * one app picked loads that app's messages only, from the server, with
+     * its own cursors so neither load can skip the other's messages.
+     */
+    private fun syncForCurrentFilter(): ChatSync = ChatSync.fromApiForSource(
+        Api(store.baseUrl, store.tokenFor(serverId)), db, serverId, deviceId,
+        source = "chat",
+        apps = currentAppFilterValues() ?: emptyList(),
+    )
+
+    /**
      * Every stored app value that means the picked app — one app can be stored under
      * more than one value, and picking it must show all of them. Null means All apps.
      */
@@ -336,7 +347,7 @@ class ChatsActivity : AppCompatActivity() {
         showProgress(getString(R.string.loading_newest))
         refreshJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val result = sync.syncNew { newSaved, batches ->
+                val result = syncForCurrentFilter().syncNew { newSaved, batches ->
                     runOnUiThread {
                         showProgress(
                             getString(R.string.loading_newest_progress, newSaved, batches),
@@ -417,7 +428,7 @@ class ChatsActivity : AppCompatActivity() {
         setLoading(true)
         loadJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val result = sync.loadMore()
+                val result = syncForCurrentFilter().loadMore()
                 withContext(Dispatchers.Main) {
                     showProgress(
                         if (result.endReached) {
@@ -450,11 +461,11 @@ class ChatsActivity : AppCompatActivity() {
         setLoading(true)
         loadJob = lifecycleScope.launch(Dispatchers.IO) {
             try {
-                val startCount = db.countEvents(serverId, deviceId, "message")
-                val result = sync.loadAll(dayStartInstant()) { savedSoFar, batches, endReached ->
+                val startCount = db.countEvents(serverId, deviceId, "message", "chat")
+                val result = syncForCurrentFilter().loadAll(dayStartInstant()) { savedSoFar, batches, endReached ->
                     runOnUiThread {
                         val more = savedSoFar - startCount
-                        showProgress(getString(R.string.loading_progress, more, batches))
+                        showProgress(getString(R.string.loading_progress, more, batches, savedSoFar))
                         if (endReached) showProgress(getString(R.string.end_of_list))
                     }
                 }

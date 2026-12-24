@@ -57,9 +57,10 @@
     <string name="end_of_list">This is the end of the list — no more messages to load.</string>
     <string name="end_of_thread">This is the start of the saved conversation.</string>
     <string name="loaded_total">Loaded %1$d messages so far.</string>
-    <string name="loading_progress">Loaded %1$d more messages so far — %2$d batches.</string>
+    <string name="loading_progress">%1$d new this run — %2$d batches — %3$d saved on this phone in total.</string>
     <string name="stopped_early">Stopped — %1$d messages saved so far. Tap “Load all messages” again to carry on.</string>
     <string name="load_failed">Could not load: %1$s</string>
+    <string name="load_failed_resume">Loading stopped (%1$s). %2$d messages are saved on this phone — nothing loaded so far is lost. Tap “Load all” again and it resumes where it stopped.</string>
     <string name="synced_new">New messages synced.</string>
     <string name="match_count">%1$d matching messages</string>
     <string name="clear">Clear</string>

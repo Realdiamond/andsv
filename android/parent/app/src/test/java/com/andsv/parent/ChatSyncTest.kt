@@ -47,6 +47,7 @@ class ChatSyncTest {
     private fun chatSync(
         fetchPage: suspend (String?, String?) -> EventPage,
         source: String = "chat",
+        apps: List<String> = emptyList(),
         fetchSync: suspend (String?, String?, Boolean) -> SyncPage =
             { _, _, checkpoint ->
                 if (checkpoint) {
@@ -60,6 +61,8 @@ class ChatSyncTest {
         fetchSync = fetchSync,
         db = db, server = "aws", deviceId = "device-g",
         source = source,
+        apps = apps,
+        retryBaseDelayMs = 0,
     )
 
     /** Save messages straight into the local copy, as an earlier load would have. */
@@ -847,5 +850,123 @@ class ChatSyncTest {
         assertEquals(1L, alerts.syncNew().newSaved)
         assertEquals(1L, db.countEvents("aws", "device-g", "message", "chat"))
         assertEquals(1L, db.countEvents("aws", "device-g", "message", "notification"))
+    }
+
+    @Test
+    fun transientPageFailureRetriesAndLoadCompletes() = runBlocking {
+        // Page two times out twice, then lands: the load must retry the page
+        // instead of aborting with everything after it unloaded.
+        var pageTwoAttempts = 0
+        val sync = chatSync(
+            fetchPage = { before, _ ->
+                if (before == null) {
+                    page(listOf(item("1"), item("2")), "2026-12-10T10:00:00Z", "2")
+                } else {
+                    pageTwoAttempts++
+                    if (pageTwoAttempts < 3) throw java.io.IOException("timeout")
+                    page(listOf(item("3")), null, null)
+                }
+            },
+        )
+        val result = sync.loadAll(dayStart = null)
+        assertEquals(3, pageTwoAttempts)
+        assertEquals(3L, result.loadedTotal)
+        assertTrue(result.endReached)
+        assertNull(result.error)
+    }
+
+    @Test
+    fun retriesExhaustedKeepsSavedAndResumeCompletes() = runBlocking {
+        // Every attempt at page two fails with a server 5xx: the load stops,
+        // page one stays saved, and a later Load all resumes and finishes
+        // without duplicating page one.
+        var failing = true
+        var attempts = 0
+        val sync = chatSync(
+            fetchPage = { before, _ ->
+                if (before == null) {
+                    page(listOf(item("1"), item("2")), "2026-12-10T10:00:00Z", "2")
+                } else {
+                    attempts++
+                    if (failing) throw java.io.IOException("server_error_503")
+                    page(listOf(item("3")), null, null)
+                }
+            },
+        )
+        val first = sync.loadAll(dayStart = null)
+        assertEquals(5, attempts)
+        assertEquals("server_error_503", first.error)
+        assertEquals(2L, db.countEvents("aws", "device-g", "message", "chat"))
+        failing = false
+        val second = sync.loadAll(dayStart = null)
+        assertNull(second.error)
+        assertTrue(second.endReached)
+        assertEquals(3L, db.countEvents("aws", "device-g", "message", "chat"))
+    }
+
+    @Test
+    fun nonTransientFailureIsNotRetried() = runBlocking {
+        var attempts = 0
+        val sync = chatSync(
+            fetchPage = { _, _ ->
+                attempts++
+                throw java.io.IOException("server_error_401")
+            },
+        )
+        val result = sync.loadAll(dayStart = null)
+        assertEquals(1, attempts)
+        assertEquals("server_error_401", result.error)
+    }
+
+    @Test
+    fun appFilteredLoadKeepsOwnCursorsAndSavesOnlyThatApp() = runBlocking {
+        // WhatsApp-only load: its sync state lives under its own key, so the
+        // all-apps load afterwards still walks everything (no hole where
+        // other apps' messages were skipped), and vice versa.
+        val waPages = listOf(
+            page(listOf(item("w1", app = "com.whatsapp")), null, null),
+        )
+        var waCalls = 0
+        val wa = chatSync(
+            fetchPage = { _, _ -> waPages[waCalls++] },
+            apps = listOf("com.whatsapp"),
+        )
+        val waResult = wa.loadAll(dayStart = null)
+        assertTrue(waResult.endReached)
+        assertEquals(1L, db.countEvents("aws", "device-g", "message", "chat"))
+        // All-apps state untouched by the filtered load.
+        assertNull(db.getSyncState("aws", "device-g", "message", "chat"))
+        assertNull(db.getSyncState("aws", "device-g", "sync", "chat"))
+        // Filtered state exists under its own key.
+        assertTrue(
+            db.getSyncState("aws", "device-g", "message", "chat|app=com.whatsapp")?.done == true,
+        )
+    }
+
+    @Test
+    fun filteredArrivalStreamSavesOnlyMatchingApp() = runBlocking {
+        // Even if a server ignores the filter params and sends a mixed page,
+        // an app-filtered catch-up saves only that app's messages.
+        db.putSyncState(
+            "aws", "device-g", "sync", "chat|app=com.whatsapp",
+            LocalDb.SyncState("2026-12-10T07:04:01Z", "old", true),
+        )
+        val wa = chatSync(
+            fetchPage = { _, _ -> page(emptyList(), null, null) },
+            apps = listOf("com.whatsapp"),
+            fetchSync = { _, _, _ ->
+                SyncPage(
+                    listOf(
+                        item("w1", app = "com.whatsapp")
+                            .copy(receivedAt = "2026-12-10T20:00:01Z"),
+                        item("b1", app = "com.whatsapp.w4b")
+                            .copy(receivedAt = "2026-12-10T20:01:01Z"),
+                    ),
+                    null, null,
+                )
+            },
+        )
+        assertEquals(1L, wa.syncNew().newSaved)
+        assertEquals(1L, db.countEvents("aws", "device-g", "message", "chat"))
     }
 }

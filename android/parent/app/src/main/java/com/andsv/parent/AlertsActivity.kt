@@ -212,14 +212,14 @@ class AlertsActivity : AppCompatActivity() {
                 val result = sync.loadAll(dayStart = null) { savedSoFar, batches, endReached ->
                     runOnUiThread {
                         val more = savedSoFar - startCount
-                        binding.progress.text = getString(R.string.loading_progress, more, batches)
+                        binding.progress.text = getString(R.string.loading_progress, more, batches, savedSoFar)
                         if (endReached) binding.progress.text = getString(R.string.end_of_list)
                     }
                 }
                 withContext(Dispatchers.Main) {
                     when {
                         result.error != null -> binding.progress.text =
-                            getString(R.string.load_failed, result.error)
+                            getString(R.string.load_failed_resume, result.error, result.loadedTotal)
                         result.endReached -> binding.progress.text = getString(R.string.end_of_list)
                         result.stoppedEarly -> binding.progress.text =
                             getString(R.string.stopped_early, result.loadedTotal)

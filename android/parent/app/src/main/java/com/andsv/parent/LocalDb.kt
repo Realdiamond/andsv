@@ -776,6 +776,25 @@ class LocalDb(context: Context) :
     }
 
     /** True when an event with this id is already saved for this server + device. */
+    /**
+     * Which of [ids] are already saved — one chunked IN query instead of a
+     * query per message, so a 3,000-message page does not stall on 3,000
+     * round-trips into a several-hundred-MB database.
+     */
+    fun existingIds(server: String, deviceId: String, ids: List<String>): Set<String> {
+        if (ids.isEmpty()) return emptySet()
+        val db = readableDatabase
+        val found = HashSet<String>()
+        for (chunk in ids.chunked(400)) {
+            val marks = chunk.joinToString(",") { "?" }
+            db.rawQuery(
+                "SELECT id FROM events WHERE server = ? AND device_id = ? AND id IN ($marks)",
+                (listOf(server, deviceId) + chunk).toTypedArray(),
+            ).use { c -> while (c.moveToNext()) found.add(c.getString(0)) }
+        }
+        return found
+    }
+
     fun hasEvent(server: String, deviceId: String, id: String): Boolean {
         val db = readableDatabase
         db.rawQuery(

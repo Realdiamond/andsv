@@ -2,6 +2,7 @@ package com.andsv.parent
 
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.yield
 import kotlin.coroutines.coroutineContext
@@ -62,7 +63,67 @@ class ChatSync(
      * share a cursor and never mix — each keeps its own list in the same table.
      */
     private val source: String = "chat",
+    /**
+     * App filter values (e.g. WhatsApp's stored values) when loading one app
+     * only; empty means every app. An app-filtered load keeps its own sync
+     * cursors under a separate key, so it never advances the all-apps cursor
+     * past other apps' messages it did not load — no holes either way.
+     */
+    private val apps: List<String> = emptyList(),
+    /** Per-page attempts before a load gives up (transient failures only). */
+    private val maxAttempts: Int = 5,
+    /** First retry wait; doubles each attempt. Tests pass 0. */
+    private val retryBaseDelayMs: Long = 2_000,
 ) {
+    /** Sync-state key: plain source for all-apps, source+apps when filtered. */
+    private val sourceKey: String =
+        if (apps.isEmpty()) source else source + "|app=" + apps.distinct().sorted().joinToString(",")
+
+    /**
+     * Run one page fetch, retrying transient failures (timeout, network
+     * drop, server 5xx) with backoff. One slow page must not kill a load
+     * that has already saved tens of thousands of messages: the page is
+     * retried, and only after every attempt fails does the load stop —
+     * with everything saved so far kept and the cursor where it stopped,
+     * so tapping Load all again resumes instead of restarting. Stop
+     * (cancellation) interrupts the wait immediately.
+     */
+    private suspend fun <T> withRetry(fetch: suspend () -> T): T {
+        var attempt = 0
+        while (true) {
+            try {
+                return fetch()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                attempt++
+                if (attempt >= maxAttempts || !isTransient(e)) throw e
+                val wait = retryBaseDelayMs shl (attempt - 1)
+                if (wait > 0) delay(wait)
+            }
+        }
+    }
+
+    private fun isTransient(e: Exception): Boolean {
+        val msg = e.message ?: ""
+        val code = Regex("server_error_(\d+)").find(msg)?.groupValues?.get(1)?.toIntOrNull()
+        if (code != null) return code >= 500 || code == 408 || code == 429
+        // Timeouts and network drops surface as IOExceptions without a code.
+        return e is java.io.IOException
+    }
+
+    private suspend fun fetchPageR(before: String?, beforeId: String?): EventPage =
+        withRetry { fetchPage(before, beforeId) }
+
+    private suspend fun fetchSyncR(after: String?, afterId: String?, checkpoint: Boolean): SyncPage =
+        withRetry { fetchSync(after, afterId, checkpoint) }
+
+    /** How many of [events] are not saved yet — one batched lookup per page. */
+    private fun newCountOf(events: List<MessageItem>): Int {
+        if (events.isEmpty()) return 0
+        val existing = db.existingIds(server, deviceId, events.map { it.id })
+        return events.count { it.id !in existing }
+    }
     data class Result(
         val loadedTotal: Long,
         val batches: Int,
@@ -85,7 +146,7 @@ class ChatSync(
     )
 
     companion object {
-        const val PAGE_SIZE = 500
+        const val PAGE_SIZE = 3000
         /**
          * How many empty pages in a row (a page with no events that still carries a
          * cursor) are tolerated before the run stops with an error. An empty page
@@ -104,18 +165,25 @@ class ChatSync(
             server: String,
             deviceId: String,
             source: String,
+            apps: List<String> = emptyList(),
         ): ChatSync =
             ChatSync(
                 fetchPage = { before, beforeId ->
-                    api.eventsPage(deviceId, source = source, limit = PAGE_SIZE, before, beforeId)
+                    api.eventsPage(deviceId, source = source, limit = PAGE_SIZE, before, beforeId, apps = apps)
                 },
                 fetchSync = { after, afterId, checkpoint ->
-                    api.syncPage(deviceId, after, afterId, checkpoint, PAGE_SIZE)
+                    // Filtered on the server: this tab/filter's events only,
+                    // a full page of them per batch.
+                    api.syncPage(
+                        deviceId, after, afterId, checkpoint, PAGE_SIZE,
+                        kind = "message", source = source, apps = apps,
+                    )
                 },
                 db = db,
                 server = server,
                 deviceId = deviceId,
                 source = source,
+                apps = apps,
             )
     }
 
@@ -139,11 +207,11 @@ class ChatSync(
      * messages and must not skip the other's.
      */
     private fun arrivalCursor(): LocalDb.SyncState? =
-        db.getSyncState(server, deviceId, "sync", source)?.takeIf { it.done }
+        db.getSyncState(server, deviceId, "sync", sourceKey)?.takeIf { it.done }
 
     private fun saveArrivalCursor(after: String, afterId: String) {
         db.putSyncState(
-            server, deviceId, "sync", source,
+            server, deviceId, "sync", sourceKey,
             LocalDb.SyncState(nextBefore = after, nextBeforeId = afterId, done = true),
         )
     }
@@ -159,7 +227,7 @@ class ChatSync(
         // arriving while the walk below runs is picked up by the next
         // refresh instead of falling between the walk and the cursor.
         val checkpoint = try {
-            fetchSync(null, null, true)
+            fetchSyncR(null, null, true)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -170,7 +238,7 @@ class ChatSync(
                 exhausted = false, reachedDayBound = false,
             )
         }
-        val saved = db.getSyncState(server, deviceId, "message", source)
+        val saved = db.getSyncState(server, deviceId, "message", sourceKey)
         val boundary = saved?.headBefore?.let { it to (saved.headBeforeId ?: "") }
         var before: String? = null
         var beforeId: String? = null
@@ -185,13 +253,13 @@ class ChatSync(
         try {
             while (true) {
                 if (!coroutineContext.isActive) throw CancellationException()
-                val page = fetchPage(before, beforeId)
+                val page = fetchPageR(before, beforeId)
                 batches++
                 if (newestSeen == null && page.events.isNotEmpty()) {
                     val first = page.events.first()
                     newestSeen = first.capturedAt to first.id
                 }
-                val newCount = page.events.count { !db.hasEvent(server, deviceId, it.id) }
+                val newCount = newCountOf(page.events)
                 db.upsertEvents(page.events.map { it.toStored(server, deviceId) })
                 newSaved += newCount
                 onProgress(newSaved, batches)
@@ -267,9 +335,9 @@ class ChatSync(
             // A walk that failed or was stopped saves nothing here, so the
             // next refresh re-checks the same ground.
             val proven = exhausted || boundary != null
-            val current = db.getSyncState(server, deviceId, "message", source)
+            val current = db.getSyncState(server, deviceId, "message", sourceKey)
             db.putSyncState(
-                server, deviceId, "message", source,
+                server, deviceId, "message", sourceKey,
                 LocalDb.SyncState(
                     nextBefore = if (exhausted) null else current?.nextBefore,
                     nextBeforeId = if (exhausted) null else current?.nextBeforeId,
@@ -323,12 +391,13 @@ class ChatSync(
         try {
             while (true) {
                 if (!coroutineContext.isActive) throw CancellationException()
-                val page = fetchSync(after, afterId, false)
+                val page = fetchSyncR(after, afterId, false)
                 batches++
                 val mine = page.events.filter {
-                    it.kind == "message" && (it.source ?: "chat") == source
+                    it.kind == "message" && (it.source ?: "chat") == source &&
+                        (apps.isEmpty() || it.app in apps)
                 }
-                val newCount = mine.count { !db.hasEvent(server, deviceId, it.id) }
+                val newCount = newCountOf(mine)
                 db.upsertEvents(mine.map { it.toStored(server, deviceId) })
                 newSaved += newCount
                 // Advance the cursor past everything the server just sent,
@@ -379,10 +448,10 @@ class ChatSync(
      * to the newest first, then walk older history from where the last load
      * stopped. [dayStart] is an ISO instant: the walk stops once a page reaches
      * older than it; null means All days — everything on the server, no cap.
-     * The walk pages across all apps (the server pages newest-first across
-     * apps), so loading with one app picked still saves the other apps'
-     * messages in those pages — nothing is lost by loading one app first, and
-     * the app filter only decides what is shown, not what is saved.
+     * Loading follows the tab and filter: with an app picked, the server
+     * pages that app's messages only (its own cursors, see [apps]); with
+     * All apps it pages every chat message. Alerts never mix into Chats
+     * and chats never mix into Alerts — each source loads its own list.
      * Calls [onProgress] after each finished page with (savedSoFar, batches, endReached).
      */
     suspend fun loadAll(
@@ -391,8 +460,9 @@ class ChatSync(
     ): Result {
         // Catch up to the newest first. This closes the gap at the top without
         // restarting the older-history walk from the beginning.
-        val caught = catchUp(dayStart) { _, batches ->
-            onProgress(db.countEvents(server, deviceId, "message", source), batches, false)
+        val baseTotal = db.countEvents(server, deviceId, "message", source)
+        val caught = catchUp(dayStart) { newSavedSoFar, batches ->
+            onProgress(baseTotal + newSavedSoFar, batches, false)
         }
         if (caught.result.error != null) return caught.result
         val batches = caught.result.batches
@@ -401,7 +471,7 @@ class ChatSync(
             val total = db.countEvents(server, deviceId, "message", source)
             return Result(total, batches, endReached = false, stoppedEarly = false, newSaved = newSaved)
         }
-        val saved = db.getSyncState(server, deviceId, "message", source)
+        val saved = db.getSyncState(server, deviceId, "message", sourceKey)
         if (saved?.done == true && saved.headBefore == null && !caught.exhausted) {
             // "Done" was saved but the copy was never verified to the end of
             // the list, so a hole can hide in the middle where neither the
@@ -459,6 +529,7 @@ class ChatSync(
         var beforeId = startBeforeId
         var batches = startBatches
         var newSaved = startNewSaved
+        val baseTotal = db.countEvents(server, deviceId, "message", source)
         var endReached = false
         var stoppedEarly = false
         var error: String? = null
@@ -469,8 +540,8 @@ class ChatSync(
                     stoppedEarly = true
                     break
                 }
-                val page = fetchPage(before, beforeId)
-                val newCount = page.events.count { !db.hasEvent(server, deviceId, it.id) }
+                val page = fetchPageR(before, beforeId)
+                val newCount = newCountOf(page.events)
                 db.upsertEvents(page.events.map { it.toStored(server, deviceId) })
                 newSaved += newCount
                 batches++
@@ -492,14 +563,14 @@ class ChatSync(
                 if (exhausted) endReached = true
                 // Keep the catch-up boundary exactly as saved; only a completed
                 // catch-up or this walk reaching the end may move it.
-                val current = db.getSyncState(server, deviceId, "message", source)
+                val current = db.getSyncState(server, deviceId, "message", sourceKey)
                 val newest = if (exhausted) {
                     db.newestSavedEvent(server, deviceId, "message", source)
                 } else {
                     null
                 }
                 db.putSyncState(
-                    server, deviceId, "message", source,
+                    server, deviceId, "message", sourceKey,
                     LocalDb.SyncState(
                         nextBefore = page.nextBefore,
                         nextBeforeId = page.nextBeforeId,
@@ -508,7 +579,7 @@ class ChatSync(
                         headBeforeId = newest?.second ?: current?.headBeforeId,
                     ),
                 )
-                onProgress(db.countEvents(server, deviceId, "message", source), batches, endReached)
+                onProgress(baseTotal + (newSaved - startNewSaved), batches, endReached)
                 if (exhausted || pastDay) break
                 // The cursor must move forward every page. If the server hands back
                 // the cursor we just used, it is looping — stop with an error
@@ -533,7 +604,7 @@ class ChatSync(
 
     /** One page from where the last load stopped — the native "Load more messages". */
     suspend fun loadMore(): Result {
-        val saved = db.getSyncState(server, deviceId, "message", source)
+        val saved = db.getSyncState(server, deviceId, "message", sourceKey)
         if (saved?.done == true) {
             // Catch up to the newest, then probe the tail. Only if older
             // history exists below the saved copy is there a page to load —
@@ -551,13 +622,13 @@ class ChatSync(
                 )
             }
             val oldest = db.oldestSavedEvent(server, deviceId, "message", source)
-            val page = fetchPage(oldest?.first, oldest?.second)
-            val newCount = page.events.count { !db.hasEvent(server, deviceId, it.id) }
+            val page = fetchPageR(oldest?.first, oldest?.second)
+            val newCount = newCountOf(page.events)
             db.upsertEvents(page.events.map { it.toStored(server, deviceId) })
             val exhausted = page.nextBefore == null
-            val current = db.getSyncState(server, deviceId, "message", source)
+            val current = db.getSyncState(server, deviceId, "message", sourceKey)
             db.putSyncState(
-                server, deviceId, "message", source,
+                server, deviceId, "message", sourceKey,
                 LocalDb.SyncState(
                     page.nextBefore, page.nextBeforeId, exhausted,
                     headBefore = current?.headBefore,
@@ -570,13 +641,13 @@ class ChatSync(
                 newSaved = caught.result.newSaved + newCount,
             )
         }
-        val page = fetchPage(saved?.nextBefore, saved?.nextBeforeId)
-        val newCount = page.events.count { !db.hasEvent(server, deviceId, it.id) }
+        val page = fetchPageR(saved?.nextBefore, saved?.nextBeforeId)
+        val newCount = newCountOf(page.events)
         db.upsertEvents(page.events.map { it.toStored(server, deviceId) })
         val exhausted = page.nextBefore == null
         val newest = if (exhausted) db.newestSavedEvent(server, deviceId, "message", source) else null
         db.putSyncState(
-            server, deviceId, "message", source,
+            server, deviceId, "message", sourceKey,
             LocalDb.SyncState(
                 page.nextBefore, page.nextBeforeId, exhausted,
                 headBefore = newest?.first ?: saved?.headBefore,
@@ -600,15 +671,15 @@ class ChatSync(
      */
     private suspend fun tailProbe(): Boolean {
         val oldest = db.oldestSavedEvent(server, deviceId, "message", source) ?: return true
-        val tail = fetchPage(oldest.first, oldest.second)
+        val tail = fetchPageR(oldest.first, oldest.second)
         if (tail.events.isNotEmpty()) return false
         return tail.nextBefore == null
     }
 
     /** Forget where loading got to, so the next Load all walks from the newest page. */
     fun resetSync() {
-        db.clearSyncState(server, deviceId, "message", source)
-        db.clearSyncState(server, deviceId, "sync", source)
+        db.clearSyncState(server, deviceId, "message", sourceKey)
+        db.clearSyncState(server, deviceId, "sync", sourceKey)
     }
 
     private fun parseOrNull(text: String): Instant? =

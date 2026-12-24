@@ -199,9 +199,15 @@ class Api(private val baseUrl: String, private val token: String? = null) {
         limit: Int = 500,
         before: String? = null,
         beforeId: String? = null,
+        apps: List<String> = emptyList(),
     ): EventPage = withContext(Dispatchers.IO) {
         val params = StringBuilder("kind=message&limit=$limit")
         if (source != null) params.append("&source=").append(URLEncoder.encode(source, "UTF-8"))
+        // App filter goes to the server: the page is that app's messages only,
+        // not every app's messages filtered down on the phone.
+        if (apps.isNotEmpty()) {
+            params.append("&app=").append(URLEncoder.encode(apps.joinToString(","), "UTF-8"))
+        }
         if (before != null) params.append("&before=").append(URLEncoder.encode(before, "UTF-8"))
         if (beforeId != null) params.append("&beforeId=").append(URLEncoder.encode(beforeId, "UTF-8"))
         val path = "/v1/devices/" + URLEncoder.encode(deviceId, "UTF-8") + "/events?$params"
@@ -235,9 +241,20 @@ class Api(private val baseUrl: String, private val token: String? = null) {
         afterId: String? = null,
         checkpoint: Boolean = false,
         limit: Int = 500,
+        kind: String? = null,
+        source: String? = null,
+        apps: List<String> = emptyList(),
     ): SyncPage = withContext(Dispatchers.IO) {
         val params = StringBuilder("limit=$limit")
         if (checkpoint) params.append("&checkpoint=1")
+        // Tab/filter scoping: the server sends only this tab's events, so a
+        // batch is a full page of alerts (or chats, or one app's chats)
+        // instead of a page of everything with a few alerts inside.
+        if (kind != null) params.append("&kind=").append(URLEncoder.encode(kind, "UTF-8"))
+        if (source != null) params.append("&source=").append(URLEncoder.encode(source, "UTF-8"))
+        if (apps.isNotEmpty()) {
+            params.append("&app=").append(URLEncoder.encode(apps.joinToString(","), "UTF-8"))
+        }
         if (after != null) params.append("&after=").append(URLEncoder.encode(after, "UTF-8"))
         if (afterId != null) params.append("&afterId=").append(URLEncoder.encode(afterId, "UTF-8"))
         val path = "/v1/devices/" + URLEncoder.encode(deviceId, "UTF-8") + "/sync?$params"
