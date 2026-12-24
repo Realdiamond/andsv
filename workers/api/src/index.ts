@@ -458,6 +458,43 @@ function ensureContentKeyIndex(db: D1Database) {
 // as the missing content_key index (2026-12-08) and the suspected cause of
 // the 2026-12-10 burn. Create them once per isolate (same definitions as
 // schema.sql). A failed attempt clears the cache so a later request retries.
+// Filtered loading (2026-12-24): plaintext app tag so a tab/filter pages only
+// its own events. Live D1 predates the column; add it once per isolate. The
+// filtered indexes are created only when a filtered request actually arrives
+// (first such load after unfreeze), not on every isolate start.
+let appColumnReady: Promise<unknown> | null = null;
+function ensureAppColumn(db: D1Database) {
+  appColumnReady ??= db.prepare("ALTER TABLE events ADD COLUMN app TEXT").run().catch(() => null);
+  return appColumnReady;
+}
+let appIndexReady: Promise<unknown> | null = null;
+function ensureAppIndexes(db: D1Database) {
+  appIndexReady ??= ensureAppColumn(db)
+    .then(async () => {
+      await db.prepare(
+        "CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_app_time ON events(device_id, kind, source, app, captured_at DESC, id DESC)",
+      ).run();
+      await db.prepare(
+        "CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_app_received ON events(device_id, kind, source, app, received_at, id)",
+      ).run();
+    })
+    .catch(() => { appIndexReady = null; });
+  return appIndexReady;
+}
+/** Plaintext app tag from a payload, exactly as the phone sent it. */
+function appOf(payload: unknown): string | null {
+  const p = (payload ?? {}) as Record<string, unknown>;
+  for (const key of ["app", "package", "packageName"]) {
+    const v = p[key];
+    if (typeof v === "string" && v.trim()) return v.trim().slice(0, 120);
+  }
+  return null;
+}
+/** Parse a comma-separated app filter (one app can be stored under several values). */
+function parseAppFilter(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return [...new Set(raw.split(",").map((v) => v.trim()).filter(Boolean))].slice(0, 20);
+}
 let clientIndexReady: Promise<unknown> | null = null;
 function ensureClientIndex(db: D1Database) {
   clientIndexReady ??= db
@@ -1395,11 +1432,12 @@ async function insertEvent(
   const id = crypto.randomUUID();
   const isUnknownChat =
     e.kind === "message" && source === "chat" && conversation.startsWith("Unknown chat");
+  await ensureAppColumn(env.DB);
   await env.DB.prepare(
-    `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key, content_key)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key, content_key, app)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
-    .bind(id, deviceId, e.kind, e.capturedAt, now, stored, encrypt ? 1 : 0, e.clientId ?? null, source, dedupKey, isUnknownChat ? contentKey : null)
+    .bind(id, deviceId, e.kind, e.capturedAt, now, stored, encrypt ? 1 : 0, e.clientId ?? null, source, dedupKey, isUnknownChat ? contentKey : null, appOf(e.payload))
     .run();
   if (dedup) {
     // Record the new row so later events in this batch dedup against it,
@@ -1481,8 +1519,8 @@ async function evaluateGeofences(
       const payload = { zoneId: z.id, zoneName: z.name, transition, lat, lon };
       const stored = await encryptJson(payload, env.ANDSV_ENCRYPTION_KEY);
       await env.DB.prepare(
-        `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key)
-         VALUES (?, ?, 'geofence', ?, ?, ?, 1, NULL, NULL, NULL)`,
+        `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key, app)
+         VALUES (?, ?, 'geofence', ?, ?, ?, 1, NULL, NULL, NULL, NULL)`,
       )
         .bind(crypto.randomUUID(), deviceId, capturedAt, now, stored)
         .run();
@@ -1770,7 +1808,7 @@ app.post("/v1/devices/:id/hold/import", async (c) => {
   if (!deviceId) return c.json({ error: "not_found" }, 404);
   if (!c.env.MEDIA) return c.json({ error: "media_unavailable" }, 503);
   const del = c.req.query("delete") === "1";
-  const limit = Math.min(Math.max(parseInt(c.req.query("limit") ?? "100", 10) || 100, 1), 500);
+  const limit = Math.min(Math.max(parseInt(c.req.query("limit") ?? "100", 10) || 100, 1), 1000);
   const listed = await c.env.MEDIA.list({ prefix: `${HOLD_PREFIX}${deviceId}/`, limit });
   const keys = listed.objects.map((o) => o.key).sort();
   const now = new Date().toISOString();
@@ -1844,6 +1882,7 @@ interface EventRow {
   payload: string;
   encrypted: number;
   source?: string;
+  app?: string | null;
 }
 
 app.get("/v1/devices/:id/events", async (c) => {
@@ -1858,7 +1897,9 @@ app.get("/v1/devices/:id/events", async (c) => {
 
   const kind = c.req.query("kind");
   const source = c.req.query("source"); // "chat" | "notification" (message events only)
-  const limit = Math.min(Math.max(parseInt(c.req.query("limit") ?? "100", 10) || 100, 1), 500);
+  const apps = parseAppFilter(c.req.query("app"));
+  if (apps.length > 0) await ensureAppIndexes(c.env.DB);
+  const limit = Math.min(Math.max(parseInt(c.req.query("limit") ?? "100", 10) || 100, 1), 4000);
   // Keyset pagination: give back the (capturedAt,id) of the last row as a cursor; the next page
   // asks for everything strictly older than it. This never skips or repeats a row even when many
   // share the same captured_at, so "load older" can walk the entire history a page at a time.
@@ -1874,6 +1915,10 @@ app.get("/v1/devices/:id/events", async (c) => {
   if (source) {
     conds.push("source = ?");
     args.push(source);
+  }
+  if (apps.length > 0) {
+    conds.push(`app IN (${apps.map(() => "?").join(", ")})`);
+    args.push(...apps);
   }
   if (before) {
     conds.push("(captured_at < ? OR (captured_at = ? AND id < ?))");
@@ -1924,24 +1969,40 @@ app.get("/v1/devices/:id/sync", async (c) => {
     "CREATE INDEX IF NOT EXISTS idx_events_device_received ON events(device_id, received_at, id)",
   ).run();
   await syncIndexReady;
+  // Optional tab/filter scoping (kind/source/app): a page is 500 of that
+  // tab's events, not 500 of everything. Absent = full stream as before.
+  const fKind = c.req.query("kind");
+  const fSource = c.req.query("source");
+  const fApps = parseAppFilter(c.req.query("app"));
+  const filterConds: string[] = [];
+  const filterArgs: unknown[] = [];
+  if (fKind) { filterConds.push("kind = ?"); filterArgs.push(fKind); }
+  if (fSource) { filterConds.push("source = ?"); filterArgs.push(fSource); }
+  if (fApps.length > 0) {
+    filterConds.push(`app IN (${fApps.map(() => "?").join(", ")})`);
+    filterArgs.push(...fApps);
+  }
+  if (filterConds.length > 0) await ensureAppIndexes(c.env.DB);
+  const filterSql = filterConds.length ? ` AND ${filterConds.join(" AND ")}` : "";
   if (c.req.query("checkpoint") === "1") {
     const last = await c.env.DB.prepare(
-      "SELECT received_at, id FROM events WHERE device_id = ? ORDER BY received_at DESC, id DESC LIMIT 1",
-    ).bind(deviceId).first<{ received_at: string; id: string }>();
+      `SELECT received_at, id FROM events WHERE device_id = ?${filterSql} ORDER BY received_at DESC, id DESC LIMIT 1`,
+    ).bind(deviceId, ...filterArgs).first<{ received_at: string; id: string }>();
     return c.json({ device: toSummary(row), events: [], nextAfter: last?.received_at ?? null, nextAfterId: last?.id ?? null });
   }
   const after = c.req.query("after") ?? "";
   const afterId = c.req.query("afterId") ?? "";
-  const limit = Math.min(Math.max(parseInt(c.req.query("limit") ?? "500", 10) || 500, 1), 500);
+  const limit = Math.min(Math.max(parseInt(c.req.query("limit") ?? "500", 10) || 500, 1), 4000);
   const { results } = await c.env.DB.prepare(
-    `SELECT id, kind, captured_at, received_at, payload, encrypted, source FROM events
-      WHERE device_id = ? AND (received_at > ? OR (received_at = ? AND id > ?))
+    `SELECT id, kind, captured_at, received_at, payload, encrypted, source, app FROM events
+      WHERE device_id = ?${filterSql} AND (received_at > ? OR (received_at = ? AND id > ?))
       ORDER BY received_at ASC, id ASC LIMIT ?`,
-  ).bind(deviceId, after, after, afterId, limit).all<EventRow>();
+  ).bind(deviceId, ...filterArgs, after, after, afterId, limit).all<EventRow>();
   const key = c.env.ANDSV_ENCRYPTION_KEY;
   const events = await Promise.all(results.map(async (r) => ({
     id: r.id, deviceId, kind: r.kind, capturedAt: r.captured_at, receivedAt: r.received_at,
     source: r.source ?? undefined,
+    app: r.app ?? undefined,
     payload: r.encrypted ? await decryptJson(r.payload, key) : JSON.parse(r.payload),
   })));
   const last = results.length === limit ? results[results.length - 1] : null;
@@ -2194,11 +2255,12 @@ app.post("/v1/media", async (c) => {
   const now = new Date().toISOString();
   const stored = await encryptJson(payload, c.env.ANDSV_ENCRYPTION_KEY);
   const id = crypto.randomUUID();
+  await ensureAppColumn(c.env.DB);
   await c.env.DB.prepare(
-    `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key)
-     VALUES (?, ?, 'media', ?, ?, ?, 1, ?, NULL, NULL)`,
+    `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key, app)
+     VALUES (?, ?, 'media', ?, ?, ?, 1, ?, NULL, NULL, ?)`,
   )
-    .bind(id, device.id, capturedAt, now, stored, clientId ?? null)
+    .bind(id, device.id, capturedAt, now, stored, clientId ?? null, appOf(payload))
     .run();
   await c.env.DB.prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?").bind(now, device.id).run();
   return c.json({ id, deduped: false }, 201);

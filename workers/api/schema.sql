@@ -55,7 +55,10 @@ CREATE TABLE IF NOT EXISTS events (
   -- "Unknown chat" rows: lets a later titled re-read of the same message find and
   -- re-attribute the unknown row instead of storing a duplicate. (Live D1 predates
   -- this column; the Worker adds it lazily on first request, see ensureContentKeyColumn.)
-  content_key TEXT
+  content_key TEXT,
+  -- Plaintext app tag (payload app/package) for tab/app-filtered loading.
+  -- (Live D1 predates this column; the Worker adds it lazily, see ensureAppColumn.)
+  app         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_device_kind_time
   ON events(device_id, kind, captured_at DESC);
@@ -73,6 +76,11 @@ CREATE INDEX IF NOT EXISTS idx_events_dedup
 -- Unknown-chat merge lookup: a titled re-read finds its unknown row by content alone.
 CREATE INDEX IF NOT EXISTS idx_events_content_key
   ON events(device_id, content_key) WHERE content_key IS NOT NULL;
+-- Tab/app-filtered loading pages only its own rows.
+CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_app_time
+  ON events(device_id, kind, source, app, captured_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_app_received
+  ON events(device_id, kind, source, app, received_at, id);
 
 -- Watchlist: per-device names / numbers / keywords the parent collects.
 CREATE TABLE IF NOT EXISTS watch_terms (
