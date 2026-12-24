@@ -173,6 +173,11 @@ try {
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_app_received ON events(device_id, kind, source, app, received_at, id)",
   );
+  // Tab sync without an app filter orders by received_at within kind+source;
+  // without this the planner scans the whole received stream filtering.
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_received ON events(device_id, kind, source, received_at, id)",
+  );
 } catch {
   /* indexes already present */
 }

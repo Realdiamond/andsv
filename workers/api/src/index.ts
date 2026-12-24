@@ -477,6 +477,9 @@ function ensureAppIndexes(db: D1Database) {
       await db.prepare(
         "CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_app_received ON events(device_id, kind, source, app, received_at, id)",
       ).run();
+      await db.prepare(
+        "CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_received ON events(device_id, kind, source, received_at, id)",
+      ).run();
     })
     .catch(() => { appIndexReady = null; });
   return appIndexReady;

@@ -81,6 +81,8 @@ CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_app_time
   ON events(device_id, kind, source, app, captured_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_app_received
   ON events(device_id, kind, source, app, received_at, id);
+CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_received
+  ON events(device_id, kind, source, received_at, id);
 
 -- Watchlist: per-device names / numbers / keywords the parent collects.
 CREATE TABLE IF NOT EXISTS watch_terms (
