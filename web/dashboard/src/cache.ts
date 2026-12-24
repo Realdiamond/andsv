@@ -37,8 +37,9 @@ export interface DeviceSnapshot {
   statusEvt: EventEnvelope<StatusPayload> | null;
   watchAll: { groups: WatchGroup[]; total: number } | null;
   zones: Geofence[];
-  histCursor: Record<"chat" | "notification", { before: string | null; beforeId: string | null } | null>;
-  histDone: Record<"chat" | "notification", boolean>;
+  // Keyed by histKey(source, app): "chat|all", "notification|com.whatsapp", …
+  histCursor: Record<string, { before: string | null; beforeId: string | null } | null>;
+  histDone: Record<string, boolean>;
 }
 
 const DB_NAME = "andsv-dashboard-cache";

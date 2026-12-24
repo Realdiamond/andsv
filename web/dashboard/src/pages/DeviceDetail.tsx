@@ -82,6 +82,7 @@ import { Watchlist } from "../components/Watchlist.tsx";
 import { Media } from "../components/Media.tsx";
 import {
   appName,
+  appValuesForLabel,
   avatarHue,
   dayLabel,
   formatCallDuration,
@@ -94,12 +95,24 @@ import {
   checkIn,
   shortTime,
 } from "../lib/format.ts";
+import {
+  HISTORY_PAGE_SIZE,
+  INITIAL_HISTORY_PAGES,
+  OLDER_HISTORY_PAGES,
+  LOAD_ALL_MSG_PAGES,
+  LOAD_ALL_PAGES,
+  LOAD_ALL_MSG_CAP,
+  LOAD_ALL_KIND_CAP,
+  histKey,
+  migrateHistKeys,
+  retryPage,
+} from "../lib/paging.ts";
 
-// The app picker value for "every app at once". The server pages come
-// newest-first across all apps and are merged into one list, so loading and
-// searching every app together costs nothing extra — the data is already
-// fetched. "all" is not a real app package, so it must never be passed to
-// loadHistoryPages as an app filter (that takes null for "no filter").
+// The app picker value for "every app at once". Loading follows the picker:
+// a chosen app loads that app only from the server (3,000 real items per
+// batch, its own cursor); "all" loads every app together. "all" is not a
+// real app package, so it must never be passed to loadHistoryPages as an app
+// filter (that takes null for "no filter").
 const ALL_APPS = "all";
 // Messenger (com.facebook.orca) chats are captured on screen, but the reader
 // never learns the contact's name, so they land under screen labels like
@@ -186,12 +199,10 @@ function lowerFirst(s: string): string {
 /** Newest-first page the fast poll pulls to keep the live view fresh. */
 const MSG_PAGE = 40;
 
-// History is loaded in bounded batches to keep database row-reads low. On open we pull the most
-// recent INITIAL_HISTORY_PAGES pages per source; "Load older messages" pulls OLDER_HISTORY_PAGES
-// more each tap. 4 * 500 = the newest ~2,000 messages per source up front.
-const HISTORY_PAGE_SIZE = 500;
-const INITIAL_HISTORY_PAGES = 4;
-const OLDER_HISTORY_PAGES = 4;
+// History is loaded in bounded batches of 3,000 (see lib/paging.ts): one batch
+// per source on open, one more batch per "Load older messages" tap. The server
+// filters by source and app, so every item in a batch is the tab/filter asked
+// for — nothing is downloaded and thrown away.
 
 type MsgSource = "chat" | "notification";
 type Cursor = { before: string | null; beforeId: string | null };
@@ -395,11 +406,11 @@ function loadRangeLabel(range: LoadRange, day: string): string {
   return day ? dayLabel(day) : "That day";
 }
 
-// "Load everything" page caps. The server returns at most 500 rows per page; these caps bound
-// one tap so it can't pull an unbounded history into the browser at once. A single day almost
-// never hits them; "All days" on a busy phone will, and the panel says so when it happens.
-const LOAD_ALL_MSG_PAGES = 200; // 100,000 messages per source
-const LOAD_ALL_PAGES = 40; // 20,000 rows per other kind
+// "Load everything" caps (lib/paging.ts): 34 batches of 3,000 ≈ 100,000
+// messages per source and 7 batches ≈ 21,000 rows per other kind bound one
+// tap so it can't pull unbounded history into the browser at once. A single
+// day almost never hits them; "All days" on a busy phone will, and the panel
+// says so when it happens.
 const LOAD_ALL_STATE_CAP = 50000;
 
 const CALL_WORDS: Record<string, string> = {
@@ -903,7 +914,7 @@ export function DeviceDetail() {
     try {
       const [e, u, gf] = await Promise.all([
         api.getEvents(id, "location", 200),
-        api.getEvents(id, "app_usage", 500),
+        api.getEvents(id, "app_usage", HISTORY_PAGE_SIZE),
         api.getEvents(id, "geofence", 200),
       ]);
       setEvents(e.events as EventEnvelope<LocationPayload>[]);
@@ -998,14 +1009,13 @@ export function DeviceDetail() {
   // daily read budget. Instead we load the most recent HISTORY_PAGE_SIZE * INITIAL_HISTORY_PAGES
   // messages per source up front, remember where we stopped, and fetch older ones only when the
   // parent taps "Load older messages".
-  const [histCursor, setHistCursor] = useState<Record<MsgSource, Cursor | null>>({
-    chat: null,
-    notification: null,
-  });
-  const [histDone, setHistDone] = useState<Record<MsgSource, boolean>>({
-    chat: false,
-    notification: false,
-  });
+  // Cursors/done are keyed by histKey(source, app): an app-filtered load
+  // (WhatsApp only) keeps its own cursor and can never advance the all-apps
+  // cursor past other apps' messages. histRangeDone[key] is the day-filter
+  // start (ms, null = All days) whose range is fully loaded for that key.
+  const [histCursor, setHistCursor] = useState<Record<string, Cursor | null>>({});
+  const [histDone, setHistDone] = useState<Record<string, boolean>>({});
+  const [histRangeDone, setHistRangeDone] = useState<Record<string, number | null>>({});
   const [loadingOlder, setLoadingOlder] = useState(false);
 
   // Load up to `pages` older pages for one source, starting from `start` (null = newest).
@@ -1033,7 +1043,16 @@ export function DeviceDetail() {
       for (let i = 0; i < pages; i++) {
         let r;
         try {
-          r = await api.getEvents(id, "message", HISTORY_PAGE_SIZE, { source, before, beforeId });
+          // Server-side app filter: the batch is 3,000 items of this source
+          // AND this app. Transient failures retry instead of ending the load.
+          r = await retryPage(() =>
+            api.getEvents(id, "message", HISTORY_PAGE_SIZE, {
+              source,
+              before,
+              beforeId,
+              ...(app ? { app: appValuesForLabel(app) } : {}),
+            }),
+          );
         } catch {
           return { cursor: before ? { before, beforeId: beforeId ?? null } : start, done: false, rangeDone: false, added, error: true };
         }
@@ -1043,7 +1062,7 @@ export function DeviceDetail() {
         if (page.length) cacheClearedRef.current = false;
         for (const e of page) {
           if (sinceMs !== null && new Date(e.capturedAt).getTime() < sinceMs) continue;
-          if (app !== null && e.payload.app !== app) continue;
+          if (app !== null && appName(e.payload.app) !== appName(app)) continue;
           added += 1;
         }
         if (source === "chat") setChatMsgs((prev) => mergeMsgs(prev, page));
@@ -1065,14 +1084,18 @@ export function DeviceDetail() {
   useEffect(() => {
     if (cacheState !== "miss" && cacheState !== "off") return;
     let cancelled = false;
-    setHistCursor({ chat: null, notification: null });
-    setHistDone({ chat: false, notification: false });
+    setHistCursor({});
+    setHistDone({});
+    setHistRangeDone({});
     (async () => {
       for (const source of ["chat", "notification"] as const) {
-        const { cursor, done } = await loadHistoryPages(source, null, INITIAL_HISTORY_PAGES, filterSinceMs, loadAppArg(activeApp));
+        const app = loadAppArg(activeApp);
+        const { cursor, done, rangeDone } = await loadHistoryPages(source, null, INITIAL_HISTORY_PAGES, filterSinceMs, app);
         if (cancelled) return;
-        setHistCursor((prev) => ({ ...prev, [source]: cursor }));
-        setHistDone((prev) => ({ ...prev, [source]: done }));
+        const key = histKey(source, app);
+        setHistCursor((prev) => ({ ...prev, [key]: cursor }));
+        setHistDone((prev) => ({ ...prev, [key]: done }));
+        if (rangeDone) setHistRangeDone((prev) => ({ ...prev, [key]: filterSinceMs }));
       }
       if (!cancelled) {
         bootedRef.current = true;
@@ -1161,8 +1184,8 @@ export function DeviceDetail() {
         setStatusEvt(snap.statusEvt);
         setWatchAll(snap.watchAll);
         setZones(snap.zones);
-        setHistCursor(snap.histCursor);
-        setHistDone(snap.histDone);
+        setHistCursor(migrateHistKeys(snap.histCursor));
+        setHistDone(migrateHistKeys(snap.histDone));
         bootedRef.current = true;
         seedOkRef.current = true;
         setCacheState("hit");
@@ -1260,7 +1283,7 @@ export function DeviceDetail() {
 
   // "Load everything": force a full load for the chosen date range, bypassing the incremental
   // sync (which only fetches events received after the cache cursor) and the bounded history
-  // (which only ever pulls the newest ~2,000 messages per source). It pages backwards through
+  // (which only ever pulls the newest batch per source). It pages backwards through
   // the server's event list per kind — the server orders by captured_at, so once a page's
   // oldest event is older than the range, every later page is older still and we can stop.
   // Everything merges into the same state the tabs read, so chats, alerts, calls, locations,
@@ -1278,6 +1301,7 @@ export function DeviceDetail() {
     setLoadAllError(null);
     setLoadAllProgress("Starting…");
     const counts = { chat: 0, notif: 0, calls: 0, locations: 0, media: 0, usage: 0, crossings: 0 };
+    let batches = 0;
     let hitCap = false;
     let stopped = false;
     const total = () =>
@@ -1294,14 +1318,20 @@ export function DeviceDetail() {
         let exhausted = false;
         let pages = 0;
         while (pages < LOAD_ALL_MSG_PAGES && !loadAllCancelRef.current) {
-          const r = await api.getEvents(id, "message", 500, { source, before, beforeId });
+          const r = await retryPage(
+            () => api.getEvents(id, "message", HISTORY_PAGE_SIZE, { source, before, beforeId }),
+            { shouldStop: () => loadAllCancelRef.current },
+          );
+          batches += 1;
           const page = r.events as EventEnvelope<MessagePayload>[];
           const kept = page.filter((e) => inRange(e.capturedAt));
           if (kept.length) {
             if (source === "chat") setChatMsgs((prev) => mergeMsgs(prev, kept));
             else setNotifMsgs((prev) => mergeMsgs(prev, kept));
             counts[source === "chat" ? "chat" : "notif"] += kept.length;
-            setLoadAllProgress(`Loading… ${total().toLocaleString()} events so far`);
+            setLoadAllProgress(
+              `Loading… ${total().toLocaleString()} events so far — ${batches} ${batches === 1 ? "batch" : "batches"} of up to ${HISTORY_PAGE_SIZE.toLocaleString()}.`,
+            );
           }
           pages += 1;
           if (!r.nextBefore) {
@@ -1320,8 +1350,11 @@ export function DeviceDetail() {
         }
         // Remember where this source stopped so "Load older messages" continues from there
         // instead of re-fetching; only mark it fully done when the server ran out of pages.
-        setHistCursor((prev) => ({ ...prev, [source]: before ? { before, beforeId } : prev[source] }));
-        if (exhausted) setHistDone((prev) => ({ ...prev, [source]: true }));
+        // Load everything is all-apps, so it records the all-apps cursor only;
+        // app-filtered cursors stay exactly where their own loads left them.
+        const key = histKey(source, null);
+        setHistCursor((prev) => ({ ...prev, [key]: before ? { before, beforeId } : prev[key] }));
+        if (exhausted) setHistDone((prev) => ({ ...prev, [key]: true }));
       }
 
       // Other kinds, newest-first, same paging. The state caps here are far above the everyday
@@ -1335,13 +1368,18 @@ export function DeviceDetail() {
         let beforeId: string | null = null;
         let pages = 0;
         while (pages < LOAD_ALL_PAGES && !loadAllCancelRef.current) {
-          const r = await api.getEvents(id, kind, 500, { before, beforeId });
+          const r = await retryPage(() => api.getEvents(id, kind, HISTORY_PAGE_SIZE, { before, beforeId }), {
+            shouldStop: () => loadAllCancelRef.current,
+          });
+          batches += 1;
           const page = r.events as EventEnvelope<P>[];
           const kept = page.filter((e) => inRange(e.capturedAt));
           if (kept.length) {
             apply(kept);
             counts[key] += kept.length;
-            setLoadAllProgress(`Loading… ${total().toLocaleString()} events so far`);
+            setLoadAllProgress(
+              `Loading… ${total().toLocaleString()} events so far — ${batches} ${batches === 1 ? "batch" : "batches"} of up to ${HISTORY_PAGE_SIZE.toLocaleString()}.`,
+            );
           }
           pages += 1;
           if (!r.nextBefore) break;
@@ -1379,13 +1417,18 @@ export function DeviceDetail() {
         let beforeId: string | null = null;
         let pages = 0;
         while (pages < LOAD_ALL_PAGES && !loadAllCancelRef.current) {
-          const r = await api.getEvents(id, "app_usage", 500, { before, beforeId });
+          const r = await retryPage(() => api.getEvents(id, "app_usage", HISTORY_PAGE_SIZE, { before, beforeId }), {
+            shouldStop: () => loadAllCancelRef.current,
+          });
+          batches += 1;
           const page = r.events as EventEnvelope<AppUsagePayload>[];
           const kept = page.filter((e) => inRange(e.capturedAt));
           if (kept.length) {
             usageKept.push(...kept);
             counts.usage += kept.length;
-            setLoadAllProgress(`Loading… ${total().toLocaleString()} events so far`);
+            setLoadAllProgress(
+              `Loading… ${total().toLocaleString()} events so far — ${batches} ${batches === 1 ? "batch" : "batches"} of up to ${HISTORY_PAGE_SIZE.toLocaleString()}.`,
+            );
           }
           pages += 1;
           if (!r.nextBefore) break;
@@ -1424,7 +1467,7 @@ export function DeviceDetail() {
           : total() > 0
             ? `Loaded ${total().toLocaleString()} events for ${label}: ${joinList(parts)}.` +
               (hitCap
-                ? " Stopped at the safety limit — pick a shorter range to load the rest."
+                ? ` Stopped at the safety limit for one tap (about ${LOAD_ALL_MSG_CAP.toLocaleString()} messages per source, ${LOAD_ALL_KIND_CAP.toLocaleString()} per other kind, in batches of ${HISTORY_PAGE_SIZE.toLocaleString()}) — pick a shorter range, or use “Load older messages” in Chats to carry on.`
                 : " Open Chats, Alerts, Calls or Location to see them.")
             : `Nothing captured for ${lowerFirst(label)}.`,
       );
@@ -1604,14 +1647,20 @@ export function DeviceDetail() {
   const activeApp =
     chatApp === ALL_APPS ? ALL_APPS : chatApp && chatApps.includes(chatApp) ? chatApp : chatApps[0] ?? null;
   const appConvs = useMemo(
-    () => (activeApp === ALL_APPS ? conversations : conversations.filter((c) => c.app === activeApp)),
+    () =>
+      activeApp === ALL_APPS
+        ? conversations
+        : conversations.filter((c) => appName(c.app) === appName(activeApp as string)),
     [conversations, activeApp],
   );
   // Does the chosen app have alerts (notifications)? If it has no on-screen chats, we point the
   // parent to the Alerts tab instead of showing a bare "nothing here". "All apps" never
   // takes this shortcut — with no chats at all there is nothing to point at.
   const activeAppHasAlerts = useMemo(
-    () => !!activeApp && activeApp !== ALL_APPS && notifMsgs.some((m) => m.payload.app === activeApp),
+    () =>
+      !!activeApp &&
+      activeApp !== ALL_APPS &&
+      notifMsgs.some((m) => appName(m.payload.app) === appName(activeApp)),
     [notifMsgs, activeApp],
   );
   // Type in the list search, and remember the word under the app it was
@@ -1673,9 +1722,27 @@ export function DeviceDetail() {
   // come newest-first, so everything from that day onwards is already on the phone. Picking
   // an earlier day (or "All days") makes this false again and loading carries on from the
   // saved cursor, so nothing is ever re-fetched.
-  const sourceRangeDone = (source: MsgSource): boolean =>
-    histDone[source] ||
-    (filterSinceMs !== null && oldestLoadedMs[source] !== null && (oldestLoadedMs[source] as number) < filterSinceMs);
+  // Done for the CURRENT app selection: that key's server list ran out, its
+  // day range was fully walked, or (all-apps only) the oldest loaded message
+  // already predates the day filter. An app-filtered key never borrows the
+  // all-apps oldest-loaded proof — other apps' history says nothing about
+  // whether this app's range is fully loaded.
+  const sourceRangeDone = (source: MsgSource): boolean => {
+    const app = loadAppArg(activeApp);
+    const key = histKey(source, app);
+    if (histDone[key]) return true;
+    if (key in histRangeDone) {
+      const doneSince = histRangeDone[key];
+      // Range completed from an earlier-or-equal start covers this filter too.
+      if (doneSince === null || (filterSinceMs !== null && doneSince <= filterSinceMs)) return true;
+    }
+    return (
+      app === null &&
+      filterSinceMs !== null &&
+      oldestLoadedMs[source] !== null &&
+      (oldestLoadedMs[source] as number) < filterSinceMs
+    );
+  };
   const moreHistory = !sourceRangeDone("chat") || !sourceRangeDone("notification");
 
   // One tap loads the next batch and appends it to the local cache, so the parent never has
@@ -1701,21 +1768,24 @@ export function DeviceDetail() {
       let notifAdded = 0;
       let errored = false;
       let stillMore = false;
+      const app = loadAppArg(activeApp);
       for (const source of ["chat", "notification"] as const) {
         if (sourceRangeDone(source)) continue;
+        const key = histKey(source, app);
         const { cursor, done, rangeDone, added: n, error } = await loadHistoryPages(
           source,
-          histCursor[source],
+          histCursor[key] ?? null,
           OLDER_HISTORY_PAGES,
           filterSinceMs,
-          loadAppArg(activeApp),
+          app,
         );
         if (source === "chat") chatAdded += n;
         else notifAdded += n;
         if (error) errored = true;
         if (!done && !rangeDone) stillMore = true;
-        setHistCursor((prev) => ({ ...prev, [source]: cursor }));
-        setHistDone((prev) => ({ ...prev, [source]: done }));
+        setHistCursor((prev) => ({ ...prev, [key]: cursor }));
+        setHistDone((prev) => ({ ...prev, [key]: done }));
+        if (rangeDone) setHistRangeDone((prev) => ({ ...prev, [key]: filterSinceMs }));
       }
       setLastLoadAdded(chatAdded);
       const appLabel = activeApp && activeApp !== ALL_APPS ? appName(activeApp) : null;
@@ -1792,8 +1862,15 @@ export function DeviceDetail() {
     // exactly where the manual button (or "Load everything") left off. A source is
     // finished for this run when the server runs out of pages for it (done) or its
     // range is fully loaded for the filter (rangeDone).
-    let cursors: Record<MsgSource, Cursor | null> = { ...histCursor };
-    const dones: Record<MsgSource, boolean> = { ...histDone };
+    const startKey = (source: MsgSource) => histKey(source, loadAppArg(startApp));
+    let cursors: Record<MsgSource, Cursor | null> = {
+      chat: histCursor[startKey("chat")] ?? null,
+      notification: histCursor[startKey("notification")] ?? null,
+    };
+    const dones: Record<MsgSource, boolean> = {
+      chat: !!histDone[startKey("chat")],
+      notification: !!histDone[startKey("notification")],
+    };
     const rangeFinished: Record<MsgSource, boolean> = {
       chat: sourceRangeDone("chat"),
       notification: sourceRangeDone("notification"),
@@ -1825,8 +1902,10 @@ export function DeviceDetail() {
           if (rangeDone) rangeFinished[source] = true;
           if (done || rangeDone) finishedThisTap += 1;
           cursors[source] = cursor;
-          setHistCursor((prev) => ({ ...prev, [source]: cursor }));
-          setHistDone((prev) => ({ ...prev, [source]: done }));
+          const key = startKey(source);
+          setHistCursor((prev) => ({ ...prev, [key]: cursor }));
+          setHistDone((prev) => ({ ...prev, [key]: done }));
+          if (rangeDone) setHistRangeDone((prev) => ({ ...prev, [key]: startSinceMs }));
         }
         if (autoCancelRef.current) break;
         totalAdded += addedThisTap;
@@ -3397,8 +3476,9 @@ export function DeviceDetail() {
                 Loads the full history for one date range into this browser — chats, alerts, calls,
                 locations and media — so the day filter and search can see it. It loads from the
                 server you are viewing now: {servers.find((s) => s.id === currentServerId)?.name ?? currentServerId}.
-                This pulls a lot at once: a whole day can be thousands of events, so it can take a
-                while and use a lot of data. Nothing is deleted; the database is only read.
+                It loads in batches of {HISTORY_PAGE_SIZE.toLocaleString()}, up to about{" "}
+                {LOAD_ALL_MSG_CAP.toLocaleString()} messages per source in one tap. This pulls a lot
+                at once, so it can use a lot of data. Nothing is deleted; the database is only read.
               </p>
               <div className="load-all-controls">
                 <label className="day-select">

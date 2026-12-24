@@ -10,6 +10,30 @@ const APP_NAMES: Record<string, string> = {
   "org.thoughtcrime.securesms": "Signal",
 };
 
+// Short names capture sometimes stores instead of the package (same list as
+// the parent app), so an app-filtered load asks the server for every stored
+// value that means this app — e.g. TikTok is two packages plus short names.
+const SHORT_APP_NAMES: Record<string, string> = {
+  whatsapp: "WhatsApp",
+  musically: "TikTok",
+  tiktok: "TikTok",
+  messenger: "Messenger",
+  orca: "Messenger",
+  instagram: "Instagram",
+  snapchat: "Snapchat",
+  telegram: "Telegram",
+  facebook: "Facebook",
+};
+
+/** Every stored app value that displays as the same app as `app`. */
+export function appValuesForLabel(app: string): string[] {
+  const label = appName(app);
+  const values = new Set<string>([app]);
+  for (const [value, name] of Object.entries(APP_NAMES)) if (name === label) values.add(value);
+  for (const [value, name] of Object.entries(SHORT_APP_NAMES)) if (name === label) values.add(value);
+  return [...values];
+}
+
 export function appName(pkg: string): string {
   if (APP_NAMES[pkg]) return APP_NAMES[pkg];
   const parts = pkg.split(".");

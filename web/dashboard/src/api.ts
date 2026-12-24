@@ -405,25 +405,27 @@ export const api = {
     id: string,
     kind?: string,
     limit = 100,
-    opts: { source?: string; before?: string | null; beforeId?: string | null } = {},
+    opts: { source?: string; app?: string | string[]; before?: string | null; beforeId?: string | null } = {},
   ) =>
     req<{ events: EventEnvelope[]; nextBefore: string | null; nextBeforeId: string | null }>(
       `/v1/devices/${id}/events?${new URLSearchParams({
         ...(kind ? { kind } : {}),
         ...(opts.source ? { source: opts.source } : {}),
+        ...(opts.app ? { app: Array.isArray(opts.app) ? opts.app.join(",") : opts.app } : {}),
         ...(opts.before ? { before: opts.before } : {}),
         ...(opts.beforeId ? { beforeId: opts.beforeId } : {}),
         limit: String(limit),
       })}`,
     ),
   // Incremental sync: only events received after the browser cache cursor.
+  // 3,000 per batch like history loading; an older server clamps the limit.
   syncDevice: (id: string, after?: string | null, afterId?: string | null, checkpoint = false) =>
     req<{ device: DeviceSummary; events: EventEnvelope[]; nextAfter: string | null; nextAfterId: string | null }>(
       `/v1/devices/${id}/sync?${new URLSearchParams({
         ...(checkpoint ? { checkpoint: "1" } : {}),
         ...(after ? { after } : {}),
         ...(afterId ? { afterId } : {}),
-        limit: "500",
+        limit: "3000",
       })}`,
     ),
   // One-time self-repair: tag historical message rows so chats/alerts split for old data too.
