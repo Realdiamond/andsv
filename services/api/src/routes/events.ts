@@ -42,6 +42,26 @@ const batchSchema = z.object({
  * the same visible screen is collapsed while a genuine repeat on another day is kept. Non-message
  * kinds get neither (locations and usage are legitimately dense).
  */
+/**
+ * Plaintext app tag for filtered loading: the payload's app/package value, kept
+ * exactly as the phone sent it (the parent filter values come from the same
+ * field). Null when the payload carries none (location, status, ...).
+ */
+export function appOf(payload: unknown): string | null {
+  const p = (payload ?? {}) as Record<string, unknown>;
+  for (const key of ["app", "package", "packageName"]) {
+    const v = p[key];
+    if (typeof v === "string" && v.trim()) return v.trim().slice(0, 120);
+  }
+  return null;
+}
+
+/** Parse a comma-separated app filter (one app can be stored under several values). */
+export function parseAppFilter(raw: string | undefined): string[] {
+  if (!raw) return [];
+  return [...new Set(raw.split(",").map((v) => v.trim()).filter(Boolean))].slice(0, 20);
+}
+
 function messageMeta(
   deviceId: string,
   e: { kind: string; capturedAt: string; payload?: unknown },
@@ -96,13 +116,14 @@ function insertEvent(
       .get(deviceId, dedupKey) as { id: string } | undefined;
     if (dup) return { id: dup.id, deduped: true };
   }
+  const app = appOf(e.payload);
   const sensitive = !isEventKind(e.kind) || isSensitiveKind(e.kind as EventKind);
   const stored = sensitive ? encryptJson(e.payload) : JSON.stringify(e.payload ?? null);
   const id = randomUUID();
   db.prepare(
-    `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(id, deviceId, e.kind, e.capturedAt, now, stored, sensitive ? 1 : 0, e.clientId ?? null, source, dedupKey);
+    `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key, app)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(id, deviceId, e.kind, e.capturedAt, now, stored, sensitive ? 1 : 0, e.clientId ?? null, source, dedupKey, app);
   return { id, deduped: false };
 }
 
@@ -151,8 +172,8 @@ function evaluateGeofences(deviceId: string, lat: number, lon: number, capturedA
     const transition = inside ? "enter" : "leave";
     const stored = encryptJson({ zoneId: z.id, zoneName: z.name, transition, lat, lon });
     db.prepare(
-      `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key)
-       VALUES (?, ?, 'geofence', ?, ?, ?, 1, NULL, NULL, NULL)`,
+      `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key, app)
+       VALUES (?, ?, 'geofence', ?, ?, ?, 1, NULL, NULL, NULL, NULL)`,
     ).run(randomUUID(), deviceId, capturedAt, now, stored);
     db.prepare("UPDATE geofence_state SET inside = ?, updated_at = ? WHERE device_id = ? AND zone_id = ?").run(
       inside ? 1 : 0,
@@ -238,9 +259,11 @@ export function registerEventRoutes(app: FastifyInstance): void {
 
     const query = z
       .object({
-        kind: z.string().optional(),
-        source: z.string().optional(),
-        limit: z.coerce.number().int().min(1).max(500).default(100),
+        kind: z.string().max(80).optional(),
+        source: z.string().max(80).optional(),
+        // Comma-separated app values; absent = every app (old clients unchanged).
+        app: z.string().max(2500).optional(),
+        limit: z.coerce.number().int().min(1).max(4000).default(100),
         before: z.string().optional(),
         beforeId: z.string().optional(),
       })
@@ -253,6 +276,7 @@ export function registerEventRoutes(app: FastifyInstance): void {
     if (!owned) return reply.code(404).send({ error: "not_found" });
 
     const { kind, source, limit, before, beforeId } = query.data;
+    const apps = parseAppFilter(query.data.app);
     // Keyset pagination on (captured_at, id): the next page is everything strictly older than the
     // cursor, so "load older" walks the whole history without ever skipping or repeating a row.
     const conds = ["device_id = ?"];
@@ -264,6 +288,10 @@ export function registerEventRoutes(app: FastifyInstance): void {
     if (source) {
       conds.push("source = ?");
       args.push(source);
+    }
+    if (apps.length > 0) {
+      conds.push(`app IN (${apps.map(() => "?").join(", ")})`);
+      args.push(...apps);
     }
     if (before) {
       conds.push("(captured_at < ? OR (captured_at = ? AND id < ?))");
@@ -302,27 +330,46 @@ export function registerEventRoutes(app: FastifyInstance): void {
     const query = z.object({
       after: z.string().optional(), afterId: z.string().optional(),
       checkpoint: z.string().optional(),
-      limit: z.coerce.number().int().min(1).max(500).default(500),
+      // Optional tab/filter scoping: kind/source/app restrict the stream so a
+      // page is 500 of that tab's events, not 500 of everything. Absent = the
+      // full stream exactly as before (old clients unchanged). The cursor is
+      // a position in arrival order, so a filtered page after an unfiltered
+      // cursor (or vice versa) still skips nothing the filter matches.
+      kind: z.string().max(80).optional(),
+      source: z.string().max(80).optional(),
+      app: z.string().max(2500).optional(),
+      limit: z.coerce.number().int().min(1).max(4000).default(500),
     }).safeParse(req.query);
     if (!query.success) return reply.code(400).send({ error: "invalid_query" });
     const row = db.prepare(`SELECT ${SELECT_COLS} FROM devices WHERE id = ? AND account_id = ?`)
       .get(id, accountId) as Parameters<typeof toSummary>[0] | undefined;
     if (!row) return reply.code(404).send({ error: "not_found" });
+    const apps = parseAppFilter(query.data.app);
+    const filterConds: string[] = [];
+    const filterArgs: unknown[] = [];
+    if (query.data.kind) { filterConds.push("kind = ?"); filterArgs.push(query.data.kind); }
+    if (query.data.source) { filterConds.push("source = ?"); filterArgs.push(query.data.source); }
+    if (apps.length > 0) {
+      filterConds.push(`app IN (${apps.map(() => "?").join(", ")})`);
+      filterArgs.push(...apps);
+    }
+    const filterSql = filterConds.length ? ` AND ${filterConds.join(" AND ")}` : "";
     if (query.data.checkpoint === "1") {
       const last = db.prepare(
-        "SELECT received_at, id FROM events WHERE device_id = ? ORDER BY received_at DESC, id DESC LIMIT 1",
-      ).get(id) as { received_at: string; id: string } | undefined;
+        `SELECT received_at, id FROM events WHERE device_id = ?${filterSql} ORDER BY received_at DESC, id DESC LIMIT 1`,
+      ).get(id, ...(filterArgs as never[])) as { received_at: string; id: string } | undefined;
       return reply.send({ device: toSummary(row), events: [], nextAfter: last?.received_at ?? null, nextAfterId: last?.id ?? null });
     }
     const after = query.data.after ?? "";
     const rows = db.prepare(
-      `SELECT id, kind, captured_at, received_at, payload, encrypted, source FROM events
-        WHERE device_id = ? AND (received_at > ? OR (received_at = ? AND id > ?))
+      `SELECT id, kind, captured_at, received_at, payload, encrypted, source, app FROM events
+        WHERE device_id = ?${filterSql} AND (received_at > ? OR (received_at = ? AND id > ?))
         ORDER BY received_at ASC, id ASC LIMIT ?`,
-    ).all(id, after, after, query.data.afterId ?? "", query.data.limit) as unknown as (EventRow & { source?: string })[];
+    ).all(id, ...(filterArgs as never[]), after, after, query.data.afterId ?? "", query.data.limit) as unknown as (EventRow & { source?: string; app?: string | null })[];
     const events = rows.map((r) => ({
       id: r.id, deviceId: id, kind: r.kind, capturedAt: r.captured_at, receivedAt: r.received_at,
       source: r.source ?? undefined,
+      app: r.app ?? undefined,
       payload: r.encrypted ? decryptJson(r.payload) : JSON.parse(r.payload),
     }));
     const last = rows.length === query.data.limit ? rows[rows.length - 1] : null;

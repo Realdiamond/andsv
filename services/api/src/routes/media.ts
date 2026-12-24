@@ -84,9 +84,10 @@ export function registerMediaRoutes(app: FastifyInstance): void {
     const now = new Date().toISOString();
     const id = randomUUID();
     db.prepare(
-      `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key)
-       VALUES (?, ?, 'media', ?, ?, ?, 1, ?, NULL, NULL)`,
-    ).run(id, device.id, capturedAt, now, encryptJson(payload), clientId ?? null);
+      `INSERT INTO events (id, device_id, kind, captured_at, received_at, payload, encrypted, client_id, source, dedup_key, app)
+       VALUES (?, ?, 'media', ?, ?, ?, 1, ?, NULL, NULL, ?)`,
+    ).run(id, device.id, capturedAt, now, encryptJson(payload), clientId ?? null,
+      typeof payload.app === "string" && payload.app.trim() ? payload.app.trim().slice(0, 120) : null);
     db.prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?").run(now, device.id);
     return reply.code(201).send({ id, deduped: false });
   });

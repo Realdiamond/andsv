@@ -52,6 +52,9 @@ db.exec(`
     client_id   TEXT,
     -- message events: plaintext "chat" / "notification" tag so chats and alerts load separately.
     source      TEXT,
+    -- plaintext app tag (package/label from the payload) so a tab/filter loads only its own
+    -- events server-side instead of downloading every kind and filtering on the phone.
+    app         TEXT,
     -- message events: content fingerprint that collapses same-day screen re-captures.
     dedup_key   TEXT
   );
@@ -137,7 +140,7 @@ try {
   /* column already present */
 }
 // Back-fill the source / dedup_key columns on a pre-existing dev database.
-for (const col of ["source", "dedup_key"]) {
+for (const col of ["source", "dedup_key", "app"]) {
   try {
     db.exec(`ALTER TABLE events ADD COLUMN ${col} TEXT`);
   } catch {
@@ -162,6 +165,13 @@ try {
   );
   db.exec(
     "CREATE INDEX IF NOT EXISTS idx_events_dedup ON events(device_id, dedup_key) WHERE dedup_key IS NOT NULL",
+  );
+  // Filtered loading: a tab (kind+source) or app filter pages only its own rows.
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_app_time ON events(device_id, kind, source, app, captured_at DESC, id DESC)",
+  );
+  db.exec(
+    "CREATE INDEX IF NOT EXISTS idx_events_device_kind_source_app_received ON events(device_id, kind, source, app, received_at, id)",
   );
 } catch {
   /* indexes already present */
