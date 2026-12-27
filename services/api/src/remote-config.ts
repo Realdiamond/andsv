@@ -312,6 +312,23 @@ export function validateRemoteConfigUpdate(v: unknown): boolean {
  */
 export function applyRemoteConfigUpdate(current: RemoteConfig, update: unknown): RemoteConfig {
   const merged = parseRemoteConfig(update, current);
+  // Precedence for UPDATES (not stored-row parsing): explicit flat media
+  // fields win over the nested media section. The dashboard Capture panel
+  // edits the flat fields; if a payload also carries a stale nested media{}
+  // (older dashboard seeded from the full config), nested must not silently
+  // override the user's explicit flat change. finalize() then mirrors the
+  // winning values back into both shapes, so stored rows stay consistent
+  // and /v1/rules output is unchanged.
+  if (isObj(update)) {
+    merged.media.mediaWifiOnly = bool(update.mediaWifiOnly, merged.media.mediaWifiOnly);
+    merged.media.capturePhotos = bool(update.capturePhotos, merged.media.capturePhotos);
+    merged.media.captureVoice = bool(update.captureVoice, merged.media.captureVoice);
+    merged.media.captureVideo = bool(update.captureVideo, merged.media.captureVideo);
+    merged.media.captureCalls = bool(update.captureCalls, merged.media.captureCalls);
+    merged.media.captureDocuments = bool(update.captureDocuments, merged.media.captureDocuments);
+    merged.media.limitMediaSize = bool(update.limitMediaSize, merged.media.limitMediaSize);
+    merged.media.maxMediaMb = clampInt(update.maxMediaMb, merged.media.maxMediaMb, 1, MEDIA_HARD_CAP_MB);
+  }
   const supplied = isObj(update) && typeof update.version === "number" && Number.isInteger(update.version)
     ? update.version
     : null;

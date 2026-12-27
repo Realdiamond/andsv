@@ -8,6 +8,8 @@ import {
 } from "./serverList.ts";
 
 export type { SignedServer, SignedServerList, ServerRole };
+import { pickFlatCaptureSettings } from "./lib/captureSettings.ts";
+export { pickFlatCaptureSettings };
 
 const PRIMARY_BASE = ((import.meta.env.VITE_API_BASE as string | undefined) ?? "").replace(/\/+$/, "");
 
@@ -204,7 +206,6 @@ export const DEFAULT_CAPTURE_SETTINGS: CaptureSettings = {
   limitMediaSize: true,
   maxMediaMb: 20,
 };
-
 export interface DeviceSummary {
   id: string;
   name: string | null;

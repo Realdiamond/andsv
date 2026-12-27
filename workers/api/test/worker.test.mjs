@@ -1701,3 +1701,31 @@ test("ingest sms/contact/calendar/apps: stored, source-tagged, filtered, deduped
   const syncSms = await req(`/v1/devices/${deviceId}/sync?source=sms&limit=100`, { token: accountToken });
   assert.equal((await json(syncSms)).events.length, 3);
 });
+
+test("flat media fields win over stale nested media in an update (capture panel save)", async () => {
+  const { accountToken, deviceId, deviceToken } = await setup();
+  const put = await req(`/v1/devices/${deviceId}/rules`, {
+    method: "PUT", token: accountToken,
+    body: {
+      captureSettings: {
+        version: 0,
+        mediaWifiOnly: false, capturePhotos: true, captureVideo: true, captureVoice: true,
+        captureCalls: true, captureDocuments: true, limitMediaSize: true, maxMediaMb: 100,
+        media: {
+          mediaWifiOnly: true, capturePhotos: true, captureVideo: true, captureVoice: true,
+          captureCalls: true, captureDocuments: true, limitMediaSize: true, maxMediaMb: 20,
+        },
+      },
+    },
+  });
+  assert.equal(put.status, 200);
+  const cs = (await json(put)).captureSettings;
+  assert.equal(cs.mediaWifiOnly, false);
+  assert.equal(cs.media.mediaWifiOnly, false);
+  assert.equal(cs.maxMediaMb, 100);
+  assert.equal(cs.media.maxMediaMb, 100);
+  const got = await req(`/v1/devices/${deviceId}/config`, { token: accountToken });
+  assert.equal((await json(got)).captureSettings.mediaWifiOnly, false); // persists after re-read
+  const rules = await req("/v1/rules", { token: deviceToken });
+  assert.equal((await json(rules)).captureSettings.media.maxMediaMb, 100);
+});

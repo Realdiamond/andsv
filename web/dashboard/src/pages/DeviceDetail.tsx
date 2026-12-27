@@ -67,6 +67,7 @@ import {
   type CaptureSettings,
   type ServerEntry,
   DEFAULT_CAPTURE_SETTINGS,
+  pickFlatCaptureSettings,
   type WatchTerm,
 } from "../api.ts";
 import {
@@ -777,7 +778,10 @@ export function DeviceDetail() {
   const [crossings, setCrossings] = useState<EventEnvelope<GeofencePayload>[]>([]);
   const [mediaEvents, setMediaEvents] = useState<EventEnvelope<MediaPayload>[]>([]);
   const [capture, setCapture] = useState<CaptureSettings>(DEFAULT_CAPTURE_SETTINGS);
+  const [captureError, setCaptureError] = useState<string | null>(null);
   const captureLoaded = useRef(false);
+  // Last values the server confirmed; a failed save reverts the toggles here.
+  const captureSaved = useRef<CaptureSettings>(DEFAULT_CAPTURE_SETTINGS);
   // Safe zones (geofences) + the "place a new zone" flow.
   const [zones, setZones] = useState<Geofence[]>([]);
   const [placing, setPlacing] = useState(false);
@@ -1561,16 +1565,31 @@ export function DeviceDetail() {
   // (so the 10s poll can't clobber a change in flight).
   useEffect(() => {
     if (!captureLoaded.current && device?.captureSettings) {
-      // Settings saved before video capture have no captureVideo: on.
-      setCapture({ captureVideo: true, ...device.captureSettings });
+      // device.captureSettings is the full remote config; seed ONLY the flat
+      // media fields so no stale nested media{} rides along on save.
+      const flat = pickFlatCaptureSettings(device.captureSettings);
+      setCapture(flat);
+      captureSaved.current = flat;
       captureLoaded.current = true;
     }
   }, [device]);
 
-  function saveCapture(next: CaptureSettings) {
-    const normalized = { captureVideo: true, ...next };
-    setCapture(normalized);
-    api.setCaptureSettings(id, normalized).catch(() => {});
+  async function saveCapture(next: CaptureSettings) {
+    // Send ONLY the flat fields — never nested sections or version.
+    const flat = pickFlatCaptureSettings(next);
+    setCapture(flat);
+    setCaptureError(null);
+    try {
+      const res = await api.setCaptureSettings(id, flat);
+      const confirmed = pickFlatCaptureSettings(res?.captureSettings ?? flat);
+      captureSaved.current = confirmed;
+      setCapture(confirmed);
+    } catch {
+      // Surface the failure and revert to the last server-confirmed values
+      // instead of leaving a toggle showing a change that never saved.
+      setCapture(captureSaved.current);
+      setCaptureError("Could not save capture settings. Your change was not saved — check the connection and try again.");
+    }
   }
 
   // How many matches landed today, for the Watchlist nav badge. Recomputed, never stored, so it
@@ -3546,6 +3565,11 @@ export function DeviceDetail() {
                 Choose what media the phone collects and when it uploads. These apply to this phone and
                 take effect within a few minutes.
               </p>
+              {captureError && (
+                <p className="panel-empty" role="alert" data-testid="capture-save-error">
+                  {captureError}
+                </p>
+              )}
               <ul className="toggle-list">
                 <li className="toggle-row">
                   <div>

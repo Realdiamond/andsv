@@ -378,3 +378,43 @@ test("ingest sms/contact/calendar/apps: stored, source-tagged, filtered, deduped
   });
   assert.equal(syncSms.json().events.length, 3);
 });
+
+test("flat media fields win over stale nested media in an update (capture panel save)", async () => {
+  const { accountToken, deviceId, deviceToken } = await setup();
+  // Reproduce the dashboard bug: panel seeded from full config, user turns
+  // wifi-only OFF and raises max MB in the FLAT fields, but the payload also
+  // carries the stale nested media{} with the old values.
+  const put = await app.inject({
+    method: "PUT", url: `/v1/devices/${deviceId}/rules`, headers: parent(accountToken),
+    payload: {
+      captureSettings: {
+        version: 0,
+        mediaWifiOnly: false, capturePhotos: true, captureVideo: true, captureVoice: true,
+        captureCalls: true, captureDocuments: true, limitMediaSize: true, maxMediaMb: 100,
+        media: {
+          mediaWifiOnly: true, capturePhotos: true, captureVideo: true, captureVoice: true,
+          captureCalls: true, captureDocuments: true, limitMediaSize: true, maxMediaMb: 20,
+        },
+      },
+    },
+  });
+  assert.equal(put.statusCode, 200);
+  assert.equal(put.json().captureSettings.mediaWifiOnly, false);
+  assert.equal(put.json().captureSettings.media.mediaWifiOnly, false);
+  assert.equal(put.json().captureSettings.maxMediaMb, 100);
+  assert.equal(put.json().captureSettings.media.maxMediaMb, 100);
+  // Persists after re-read (the refresh case) and reaches the child rules.
+  const got = await app.inject({ method: "GET", url: `/v1/devices/${deviceId}/config`, headers: parent(accountToken) });
+  assert.equal(got.json().captureSettings.mediaWifiOnly, false);
+  assert.equal(got.json().captureSettings.maxMediaMb, 100);
+  const rules = await app.inject({ method: "GET", url: "/v1/rules", headers: parent(deviceToken) });
+  assert.equal(rules.json().captureSettings.mediaWifiOnly, false);
+  assert.equal(rules.json().captureSettings.media.maxMediaMb, 100);
+  // Nested-only update (Remote panel JSON) still applies when no flat fields.
+  const nested = await app.inject({
+    method: "PUT", url: `/v1/devices/${deviceId}/config`, headers: parent(accountToken),
+    payload: { media: { mediaWifiOnly: true, maxMediaMb: 50 } },
+  });
+  assert.equal(nested.json().captureSettings.mediaWifiOnly, true);
+  assert.equal(nested.json().captureSettings.maxMediaMb, 50);
+});
