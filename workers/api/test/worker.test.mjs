@@ -1749,3 +1749,17 @@ test("batch: long hash clientIds accepted; one invalid event does not poison the
   assert.equal(body.accepted, 2);
   assert.equal(body.rejected.length, 1);
 });
+
+test("hidden notification rules: CRUD via config, survive other config saves", async () => {
+  const { accountToken, deviceId } = await setup();
+  const put = (body) => req(`/v1/devices/${deviceId}/config`, { method: "PUT", token: accountToken, body });
+  const rule = { id: "hide-1", app: "com.android.systemui", pattern: "Network speed * down, * up" };
+  const created = await put({ hiddenNotifications: [rule] });
+  assert.equal(created.status, 200);
+  assert.deepEqual((await json(created)).captureSettings.hiddenNotifications, [rule]);
+  const other = await put({ media: { captureVideo: false } });
+  assert.deepEqual((await json(other)).captureSettings.hiddenNotifications, [rule]);
+  const removed = await put({ hiddenNotifications: [] });
+  assert.deepEqual((await json(removed)).captureSettings.hiddenNotifications, []);
+  assert.equal((await put({ hiddenNotifications: [{ id: "", app: "x", pattern: "y" }] })).status, 400);
+});

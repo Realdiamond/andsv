@@ -48,6 +48,10 @@ export interface RemoteConfig {
     usage: boolean;
     calls: boolean;
   };
+  // Dashboard-only hide rules for Alerts. Capture/upload are unaffected:
+  // the phone keeps sending everything; matching alerts are only hidden in
+  // the dashboard view. Stored here so rules survive browser/device change.
+  hiddenNotifications: { id: string; app: string; pattern: string }[];
   // Legacy flat mirror of `media`, for child versions that predate the nested
   // config. Always kept in sync with `media` by finalize() below.
   mediaWifiOnly: boolean;
@@ -107,6 +111,7 @@ export function defaultRemoteConfig(): RemoteConfig {
       usage: true,
       calls: true,
     },
+    hiddenNotifications: [],
     mediaWifiOnly: true,
     capturePhotos: true,
     captureVoice: true,
@@ -244,6 +249,18 @@ export function parseRemoteConfig(
   cfg.features.usage = bool(f.usage, cfg.features.usage);
   cfg.features.calls = bool(f.calls, cfg.features.calls);
 
+  if (Array.isArray(v.hiddenNotifications)) {
+    cfg.hiddenNotifications = v.hiddenNotifications
+      .filter((r): r is Record<string, unknown> => isObj(r))
+      .map((r) => ({
+        id: typeof r.id === "string" ? r.id.slice(0, 64) : "",
+        app: typeof r.app === "string" ? r.app.slice(0, 200) : "",
+        pattern: typeof r.pattern === "string" ? r.pattern.slice(0, 500) : "",
+      }))
+      .filter((r) => r.id && r.pattern)
+      .slice(0, 200);
+  }
+
   return finalize(cfg);
 }
 
@@ -302,6 +319,15 @@ export function validateRemoteConfigUpdate(v: unknown): boolean {
   if (!ap || !boolFields(ap, ["captureInstalledApps"]) || !numFields(ap, ["syncIntervalMin"])) return false;
   const f = section("features");
   if (!f || !boolFields(f, ["notifications", "chatReader", "media", "location", "usage", "calls"])) return false;
+  if (v.hiddenNotifications !== undefined) {
+    if (!Array.isArray(v.hiddenNotifications) || v.hiddenNotifications.length > 200) return false;
+    for (const r of v.hiddenNotifications) {
+      if (!isObj(r)) return false;
+      if (typeof r.id !== "string" || !r.id || r.id.length > 64) return false;
+      if (typeof r.app !== "string" || r.app.length > 200) return false;
+      if (typeof r.pattern !== "string" || !r.pattern || r.pattern.length > 500) return false;
+    }
+  }
   return true;
 }
 

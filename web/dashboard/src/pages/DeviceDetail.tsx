@@ -32,6 +32,7 @@ import {
   ListChecks,
   Check,
   Eye,
+  EyeOff,
   MoreHorizontal,
   Menu,
   Moon,
@@ -100,6 +101,11 @@ import {
   countAlertTags,
   currentActivityOf,
 } from "../lib/deviceFilters.ts";
+import {
+  alertIsHidden,
+  newHiddenRule,
+  type HiddenNotificationRule,
+} from "../lib/hiddenNotifications.ts";
 import {
   appName,
   appValuesForLabel,
@@ -858,6 +864,13 @@ export function DeviceDetail() {
   // They show by default; these toggles hide them in this tab only.
   const [hideSummaryAlerts, setHideSummaryAlerts] = useState(false);
   const [hideGenericAlerts, setHideGenericAlerts] = useState(false);
+  // Dashboard-only hide rules (server-stored per device). Capture/upload
+  // are unaffected; matching alerts are only hidden in this view.
+  const [hiddenRules, setHiddenRules] = useState<HiddenNotificationRule[]>([]);
+  const [showHiddenAlerts, setShowHiddenAlerts] = useState(false);
+  const [hiddenRuleError, setHiddenRuleError] = useState<string | null>(null);
+  const [hiddenRuleDrafts, setHiddenRuleDrafts] = useState<Record<string, string>>({});
+  const hiddenRulesLoaded = useRef(false);
   const [callSearch, setCallSearch] = useState("");
   // "Load all calls" header icon: pages every call in the current day filter,
   // 3,000 per batch, until the server runs out (search then covers all of
@@ -1574,6 +1587,31 @@ export function DeviceDetail() {
     }
   }, [device]);
 
+  useEffect(() => {
+    if (!hiddenRulesLoaded.current && device?.captureSettings) {
+      const raw = (device.captureSettings as unknown as Record<string, unknown>).hiddenNotifications;
+      if (Array.isArray(raw)) {
+        setHiddenRules(raw.filter((r): r is HiddenNotificationRule =>
+          !!r && typeof r === "object" &&
+          typeof (r as HiddenNotificationRule).id === "string" &&
+          typeof (r as HiddenNotificationRule).pattern === "string"));
+      }
+      hiddenRulesLoaded.current = true;
+    }
+  }, [device]);
+
+  async function saveHiddenRules(next: HiddenNotificationRule[]) {
+    const prev = hiddenRules;
+    setHiddenRules(next);
+    setHiddenRuleError(null);
+    try {
+      await api.setDeviceConfig(id, { hiddenNotifications: next });
+    } catch {
+      setHiddenRules(prev);
+      setHiddenRuleError("Could not save hidden-notification rules. Your change was not saved.");
+    }
+  }
+
   async function saveCapture(next: CaptureSettings) {
     // Send ONLY the flat fields — never nested sections or version.
     const flat = pickFlatCaptureSettings(next);
@@ -2088,9 +2126,13 @@ export function DeviceDetail() {
   // Summary/generic counts follow the day + search filter, so the toggle
   // labels say how many of the alerts in view they would hide.
   const notifTagCounts = countAlertTags(notifBase.map((m) => m.payload));
-  const notifFiltered = notifBase.filter((m) =>
+  const notifTagFiltered = notifBase.filter((m) =>
     alertVisible(m.payload, { hideSummary: hideSummaryAlerts, hideGeneric: hideGenericAlerts }),
   );
+  const hiddenAlertCount = notifTagFiltered.filter((m) => alertIsHidden(m.payload, hiddenRules)).length;
+  const notifFiltered = showHiddenAlerts
+    ? notifTagFiltered
+    : notifTagFiltered.filter((m) => !alertIsHidden(m.payload, hiddenRules));
 
   const callQuery = callSearch.trim().toLowerCase();
   const callsFiltered = calls.filter((c) => {
@@ -2985,10 +3027,22 @@ export function DeviceDetail() {
                       {hideGenericAlerts ? "Generic hidden" : "Hide generic"}
                       {notifTagCounts.generic > 0 ? ` (${notifTagCounts.generic})` : ""}
                     </button>
-                    {(hideSummaryAlerts || hideGenericAlerts) && (
+                    <button
+                      type="button"
+                      className={`chip ${showHiddenAlerts ? "active" : ""}`}
+                      aria-pressed={showHiddenAlerts}
+                      onClick={() => setShowHiddenAlerts((v) => !v)}
+                    >
+                      {showHiddenAlerts ? "Hidden shown" : "Show hidden"}
+                      {hiddenAlertCount > 0 ? ` (${hiddenAlertCount})` : ""}
+                    </button>
+                    {(hideSummaryAlerts || hideGenericAlerts || hiddenAlertCount > 0) && (
                       <span className="muted">
                         Showing {notifFiltered.length} of {notifBase.length} alerts
                       </span>
+                    )}
+                    {hiddenRuleError && (
+                      <span className="muted" role="alert">{hiddenRuleError}</span>
                     )}
                   </div>
                   {notifFiltered.length === 0 ? (
@@ -3022,7 +3076,18 @@ export function DeviceDetail() {
                                 {alertTagsOf(m.payload).generic && (
                                   <span className="msg-tag">Generic</span>
                                 )}
+                                {alertIsHidden(m.payload, hiddenRules) && (
+                                  <span className="msg-tag">Hidden</span>
+                                )}
                                 <span className="msg-time">{shortTime(m.capturedAt)}</span>
+                                <button
+                                  type="button"
+                                  className="chip"
+                                  title="Hide notifications like this in the dashboard (still captured and stored)"
+                                  onClick={() => void saveHiddenRules([...hiddenRules, newHiddenRule(m.payload)])}
+                                >
+                                  <EyeOff size={13} /> Hide this
+                                </button>
                               </div>
                               <div className="msg-text">{m.payload.text}</div>
                             </li>
@@ -3639,6 +3704,60 @@ export function DeviceDetail() {
                   </li>
                 )}
               </ul>
+            </section>
+            <section className="panel" data-testid="hidden-notifications">
+              <div className="panel-head">
+                <EyeOff size={18} />
+                <h2>Hidden notifications</h2>
+                {hiddenRules.length > 0 && (
+                  <span className="panel-head-meta">{pluralize(hiddenRules.length, "rule")}</span>
+                )}
+              </div>
+              <p className="muted" style={{ marginBottom: "0.9rem" }}>
+                Matching alerts are hidden in this dashboard only. The phone keeps capturing
+                them and they stay stored on the server, so nothing is lost. Numbers in a
+                pattern act as wildcards, so changing values still match.
+              </p>
+              {hiddenRuleError && (
+                <p className="panel-empty" role="alert">{hiddenRuleError}</p>
+              )}
+              {hiddenRules.length === 0 ? (
+                <p className="panel-empty">
+                  No hide rules yet. Use “Hide this” on any alert to create one.
+                </p>
+              ) : (
+                <ul className="toggle-list">
+                  {hiddenRules.map((rule) => (
+                    <li className="toggle-row" key={rule.id}>
+                      <div style={{ flex: 1 }}>
+                        <div className="toggle-title">{rule.app ? appName(rule.app) : "Any app"}</div>
+                        <input
+                          type="text"
+                          aria-label="Hide rule pattern"
+                          value={hiddenRuleDrafts[rule.id] ?? rule.pattern}
+                          onChange={(e) =>
+                            setHiddenRuleDrafts((d) => ({ ...d, [rule.id]: e.target.value }))}
+                          onBlur={() => {
+                            const draft = (hiddenRuleDrafts[rule.id] ?? rule.pattern).trim();
+                            if (draft && draft !== rule.pattern) {
+                              void saveHiddenRules(hiddenRules.map((r) =>
+                                r.id === rule.id ? { ...r, pattern: draft } : r));
+                            }
+                          }}
+                          style={{ width: "100%" }}
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        className="chip"
+                        onClick={() => void saveHiddenRules(hiddenRules.filter((r) => r.id !== rule.id))}
+                      >
+                        Remove
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </section>
             <RemotePanel
               deviceId={id}

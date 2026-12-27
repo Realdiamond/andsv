@@ -443,3 +443,23 @@ test("batch: long hash clientIds accepted; one invalid event does not poison the
   assert.equal(body.rejected.length, 1);
   assert.match(body.rejected[0].error, /clientId/);
 });
+
+test("hidden notification rules: CRUD via config, survive other config saves", async () => {
+  const { accountToken, deviceId } = await setup();
+  const put = (payload: object) =>
+    app.inject({ method: "PUT", url: `/v1/devices/${deviceId}/config`, headers: parent(accountToken), payload });
+  const rule = { id: "hide-1", app: "com.android.systemui", pattern: "Network speed * down, * up" };
+  const created = await put({ hiddenNotifications: [rule] });
+  assert.equal(created.statusCode, 200);
+  assert.deepEqual(created.json().captureSettings.hiddenNotifications, [rule]);
+  // A later unrelated config save must not drop the rules.
+  const other = await put({ media: { captureVideo: false } });
+  assert.deepEqual(other.json().captureSettings.hiddenNotifications, [rule]);
+  // Edit pattern, then remove.
+  const edited = await put({ hiddenNotifications: [{ ...rule, pattern: "Network speed *" }] });
+  assert.equal(edited.json().captureSettings.hiddenNotifications[0].pattern, "Network speed *");
+  const removed = await put({ hiddenNotifications: [] });
+  assert.deepEqual(removed.json().captureSettings.hiddenNotifications, []);
+  // Bad rule rejected.
+  assert.equal((await put({ hiddenNotifications: [{ id: "", app: "x", pattern: "y" }] })).statusCode, 400);
+});
