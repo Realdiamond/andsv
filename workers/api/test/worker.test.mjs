@@ -141,6 +141,26 @@ test("media upload is stored in R2 and streamed back to the parent", async () =>
   assert.equal(await down.text(), "fake-jpeg-bytes");
 });
 
+test("video/mp4 2MB upload is accepted and streamed back; unauth rejected", async () => {
+  const { accountToken, deviceId, deviceToken } = await setup();
+  const bytes = new Uint8Array(2 * 1024 * 1024).fill(7);
+  const up = await req("/v1/media", {
+    method: "POST", token: deviceToken, body: bytes,
+    headers: { "content-type": "video/mp4", "x-media-type": "video", "content-length": String(bytes.length) },
+  });
+  assert.equal(up.status, 201);
+  const { id } = await json(up);
+  const down = await req(`/v1/devices/${deviceId}/media/${id}`, { token: accountToken });
+  assert.equal(down.status, 200);
+  assert.equal(down.headers.get("content-type"), "video/mp4");
+  assert.equal((await down.arrayBuffer()).byteLength, bytes.length);
+  const unauth = await req("/v1/media", {
+    method: "POST", body: bytes,
+    headers: { "content-type": "video/mp4", "x-media-type": "video", "content-length": String(bytes.length) },
+  });
+  assert.equal(unauth.status, 401);
+});
+
 test("unauthenticated and wrong-account access is denied", async () => {
   const { deviceId } = await setup();
   assert.equal((await req(`/v1/devices/${deviceId}/events`)).status, 401);

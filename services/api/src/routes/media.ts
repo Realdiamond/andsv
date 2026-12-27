@@ -11,15 +11,15 @@ import { hashToken, encryptJson, decryptJson } from "../crypto.ts";
 // Production uses R2; this keeps the upload/download pipeline exercisable in local tests.
 export const MEDIA_DIR = join(tmpdir(), "andsv-media-dev");
 const MEDIA_MAX_BYTES = 100 * 1024 * 1024;
-const BINARY_TYPES = [
-  "application/octet-stream",
-  "audio/mpeg",
-  "audio/amr",
-  "audio/mp4",
-  "audio/ogg",
-  "image/jpeg",
-  "image/png",
-  "image/webp",
+// Raw-buffer parsers for every content type the child can send: any
+// video/image/audio/text subtype (video/mp4, video/3gpp, image/heic,
+// audio/wav, text/plain documents, ...) plus application/* documents
+// (pdf, docx, zip, apk, octet-stream). An explicit allowlist here silently
+// rejected WhatsApp videos (415) and documents; the route itself enforces
+// auth, consent and the 100 MB cap.
+const BINARY_TYPE_PATTERNS = [
+  /^(video|image|audio|text)\/[\w.+-]+$/,
+  /^application\/[\w.+-]+$/,
 ];
 
 function authDevice(req: FastifyRequest): { id: string; consent: string | null } | null {
@@ -34,7 +34,7 @@ function authDevice(req: FastifyRequest): { id: string; consent: string | null }
 export function registerMediaRoutes(app: FastifyInstance): void {
   mkdirSync(MEDIA_DIR, { recursive: true });
   // Collect raw bytes for the binary content types the phone uploads.
-  for (const ct of BINARY_TYPES) {
+  for (const ct of BINARY_TYPE_PATTERNS) {
     try {
       app.addContentTypeParser(ct, { parseAs: "buffer", bodyLimit: MEDIA_MAX_BYTES }, (_req, body, done) =>
         done(null, body),
