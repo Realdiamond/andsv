@@ -36,6 +36,7 @@ export function appValuesForLabel(app: string): string[] {
 
 export function appName(pkg: string): string {
   if (APP_NAMES[pkg]) return APP_NAMES[pkg];
+  if (SHORT_APP_NAMES[pkg]) return SHORT_APP_NAMES[pkg];
   const parts = pkg.split(".");
   return parts[parts.length - 1] || pkg;
 }

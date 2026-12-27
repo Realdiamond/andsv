@@ -3026,3 +3026,22 @@ select:focus {
   opacity: 0.5;
   cursor: default;
 }
+
+/* Chats app tabs: one-tap switching between the main apps. */
+.chat-app-tabs {
+  display: flex; gap: 0.45rem; overflow-x: auto; padding: 0.65rem 0 0.25rem;
+  scrollbar-width: none; -webkit-overflow-scrolling: touch; max-width: 100%;
+}
+.chat-app-tabs::-webkit-scrollbar { display: none; }
+.chat-app-tab {
+  flex: 0 0 auto; display: inline-flex; align-items: center; gap: 0.4rem;
+  padding: 0.45rem 0.8rem; border-radius: 999px; border: 1px solid var(--border);
+  background: var(--surface, transparent); color: inherit; font: inherit;
+  font-size: 0.86rem; font-weight: 600; cursor: pointer; white-space: nowrap;
+}
+.chat-app-tab.active { background: var(--accent, #2563eb); border-color: var(--accent, #2563eb); color: #fff; }
+.chat-app-count {
+  font-size: 0.72rem; font-weight: 700; padding: 0.05rem 0.4rem; border-radius: 999px;
+  background: rgba(127,127,127,0.18);
+}
+.chat-app-tab.active .chat-app-count { background: rgba(255,255,255,0.25); }

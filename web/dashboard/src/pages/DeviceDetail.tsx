@@ -102,6 +102,12 @@ import {
   currentActivityOf,
 } from "../lib/deviceFilters.ts";
 import {
+  MAIN_CHAT_TABS,
+  isMainChatLabel,
+  moreChatApps,
+  resolveTabValue,
+} from "../lib/chatTabs.ts";
+import {
   alertIsHidden,
   newHiddenRule,
   type HiddenNotificationRule,
@@ -1751,7 +1757,16 @@ export function DeviceDetail() {
     return [...latest.entries()].sort((a, b) => b[1] - a[1]).map(([app]) => app);
   }, [conversations, notifMsgs]);
   const activeApp =
-    chatApp === ALL_APPS ? ALL_APPS : chatApp && chatApps.includes(chatApp) ? chatApp : chatApps[0] ?? null;
+    chatApp === ALL_APPS
+      ? ALL_APPS
+      : chatApp && (chatApps.includes(chatApp) || isMainChatLabel(appName(chatApp)))
+        ? chatApp
+        : chatApps[0] ?? null;
+  const chatCountByLabel = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of conversations) counts.set(appName(c.app), (counts.get(appName(c.app)) ?? 0) + 1);
+    return counts;
+  }, [conversations]);
   const appConvs = useMemo(
     () =>
       activeApp === ALL_APPS
@@ -2778,16 +2793,20 @@ export function DeviceDetail() {
                     {/* The day filter is always visible — on the list (to see a given day's chats)
                         and inside a thread — so it no longer only appears after opening a chat. */}
                     <DaySelect value={effectiveDay} onChange={setDayFilter} days={dayOptions} />
-                    {!openConv && (
+                    {!openConv && moreChatApps(chatApps).length > 0 && (
                       <label className="day-select">
-                        <span className="day-select-label">App</span>
+                        <span className="day-select-label">More apps</span>
                         <select
-                          value={activeApp ?? ""}
-                          aria-label="Choose app"
-                          onChange={(e) => switchChatApp(e.target.value)}
+                          value={
+                            activeApp && activeApp !== ALL_APPS && !isMainChatLabel(appName(activeApp))
+                              ? activeApp
+                              : ""
+                          }
+                          aria-label="More apps"
+                          onChange={(e) => e.target.value && switchChatApp(e.target.value)}
                         >
-                          <option value={ALL_APPS}>All apps</option>
-                          {chatApps.map((app) => (
+                          <option value="">Choose…</option>
+                          {moreChatApps(chatApps).map((app) => (
                             <option key={app} value={app}>
                               {appName(app)}
                             </option>
@@ -2798,6 +2817,38 @@ export function DeviceDetail() {
                   </div>
                 )}
               </div>
+
+              {!openConv && (
+                <div className="chat-app-tabs" role="tablist" aria-label="Chat apps">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeApp === ALL_APPS}
+                    className={`chat-app-tab ${activeApp === ALL_APPS ? "active" : ""}`}
+                    onClick={() => switchChatApp(ALL_APPS)}
+                  >
+                    All apps
+                    {conversations.length > 0 && <span className="chat-app-count">{conversations.length}</span>}
+                  </button>
+                  {MAIN_CHAT_TABS.map((t) => {
+                    const selected = !!activeApp && activeApp !== ALL_APPS && appName(activeApp) === t.label;
+                    const count = chatCountByLabel.get(t.label) ?? 0;
+                    return (
+                      <button
+                        key={t.label}
+                        type="button"
+                        role="tab"
+                        aria-selected={selected}
+                        className={`chat-app-tab ${selected ? "active" : ""}`}
+                        onClick={() => switchChatApp(resolveTabValue(t.label, chatApps))}
+                      >
+                        {t.label}
+                        {count > 0 && <span className="chat-app-count">{count}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
 
               {chatApps.length === 0 ? (
                 <p className="panel-empty">
