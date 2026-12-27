@@ -112,7 +112,7 @@ class InventoryLogicTest {
     fun contactClientIdsDeterministic() {
         val c = contact(9)
         assertEquals("contact-9-${c.hash.take(32)}", c.clientId)
-        assertEquals("contact-9-removed-${c.hash}", ContactsLogic.removedClientId(9, c.hash))
+        assertEquals("contact-9-removed-${c.hash.take(32)}", ContactsLogic.removedClientId(9, c.hash))
     }
 
     // --- Calendar --------------------------------------------------------------
@@ -155,7 +155,7 @@ class InventoryLogicTest {
         assertEquals(1000L, CalendarLogic.beginMsOfKey(a.key))
         assertEquals(null, CalendarLogic.beginMsOfKey("garbage"))
         assertEquals(
-            "calendar-5-1000-removed-${a.hash}",
+            "calendar-5-1000-removed-${a.hash.take(32)}",
             CalendarLogic.removedClientId(a.key, a.hash),
         )
     }
