@@ -53,7 +53,9 @@ class AndsvService : Service() {
     private var mediaJob: Job? = null
     private var mediaObserver: MediaObserver? = null
     private var callLogObserver: MediaObserver? = null
+    private var smsObserver: MediaObserver? = null
     private var callRecorder: CallRecorder? = null
+    private var locationIntervalSec: Int = -1
 
     override fun onCreate() {
         super.onCreate()
@@ -125,55 +127,35 @@ class AndsvService : Service() {
         // Register the keep-alive watchdog, so if this service is ever frozen/killed by the OEM it
         // gets restarted within the next cycle.
         WatchdogWorker.schedulePeriodic(this)
+        // SMS/contacts/calendar/apps reconcile backstop if this service dies.
+        CaptureWorker.schedulePeriodic(this)
         registerMediaObserver()
         registerCallLogObserver()
+        registerSmsObserver()
         // Direct call recording for Android <= 8.1 only (9+ uses the native-recorder harvester).
         // start() is re-tried on every service start so a microphone permission granted late
         // still enables it without an app restart.
         if (callRecorder == null) callRecorder = CallRecorder(applicationContext)
         callRecorder?.start()
-        if (callback == null) {
-            // High accuracy (GPS-preferred) for a tighter fix. The 60s interval keeps the battery
-            // cost reasonable — this is a periodic fix, not continuous navigation.
-            val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, INTERVAL_MS)
-                .setMinUpdateIntervalMillis(INTERVAL_MS)
-                .build()
-            val cb = object : LocationCallback() {
-                override fun onLocationResult(result: LocationResult) {
-                    val loc = result.lastLocation ?: return
-                    val capturedAt = Instant.now().toString()
-                    val accuracy = if (loc.hasAccuracy()) loc.accuracy else null
-                    scope.launch {
-                        // Reverse-geocode on the phone (its own Geocoder) so the dashboard can show a
-                        // place name instead of bare coordinates. Best-effort and off the main thread.
-                        val place = withContext(Dispatchers.IO) {
-                            reverseGeocode(loc.latitude, loc.longitude)
-                        }
-                        EventSink.location(applicationContext, loc.latitude, loc.longitude, accuracy, capturedAt, place)
-                    }
-                }
-            }
-            try {
-                fused.requestLocationUpdates(request, cb, Looper.getMainLooper())
-                callback = cb
-            } catch (e: SecurityException) {
-                // Location permission not granted yet. Leave callback null so the next service
-                // start retries — a permission granted late must not need an app restart.
-                Diag.log(this, "location", "no location permission yet; will retry")
-            }
-        }
+        OtaWorker.schedulePeriodic(this)
+        ensureLocationUpdates()
         if (usageJob == null) {
             usageJob = scope.launch {
                 while (isActive) {
-                    try {
-                        UsageReporter(this@AndsvService, store).reportNow()
-                    } catch (e: Exception) {
-                        // ignore a single failed usage report; try again next cycle
+                    val features = store.remoteConfig().features
+                    if (features.usage) {
+                        try {
+                            UsageReporter(this@AndsvService, store).reportNow()
+                        } catch (e: Exception) {
+                            // ignore a single failed usage report; try again next cycle
+                        }
                     }
-                    try {
-                        CallLogReporter(this@AndsvService, store).reportNew()
-                    } catch (e: Exception) {
-                        // ignore a single failed call-log report; try again next cycle
+                    if (features.calls) {
+                        try {
+                            CallLogReporter(this@AndsvService, store).reportNew()
+                        } catch (e: Exception) {
+                            // ignore a single failed call-log report; try again next cycle
+                        }
                     }
                     delay(USAGE_INTERVAL_MS)
                 }
@@ -189,6 +171,18 @@ class AndsvService : Service() {
                         // voice note shows within a couple of minutes, not up to the 15-min usage loop.
                         withContext(Dispatchers.IO) { MediaHarvester.scan(applicationContext) }
                     } catch (e: Exception) {
+                        // non-critical; try again next cycle
+                    }
+                    try {
+                        ServiceWatchdog.check(applicationContext)
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        // SMS/contacts/calendar/installed-apps: sync whichever
+                        // sections are due at their configured intervals.
+                        // Independent of accessibility — runs while it is down.
+                        CaptureSync.syncDue(applicationContext)
+                    } catch (_: Exception) {
                         // non-critical; try again next cycle
                     }
                     try {
@@ -237,6 +231,7 @@ class AndsvService : Service() {
                             if (rules != null) {
                                 store.blockedApps = rules.blockedApps
                                 rules.captureSettings?.let { store.applyCaptureSettings(it) }
+                                ensureLocationUpdates()
                             }
                         }
                     } catch (e: Exception) {
@@ -269,33 +264,162 @@ class AndsvService : Service() {
         if (commands.isEmpty()) return
         val done = ArrayList<String>()
         for ((id, type) in commands) {
-            // Only ack commands that actually succeeded. A failed command stays pending on
-            // the server (honest state on the dashboard) and is retried next cycle.
-            if (executeCommand(type)) done.add(id)
+            // Lock/unlock ack only on success (a failure stays pending and
+            // retries, honest state on the dashboard). Capture/status/sync
+            // ack once attempted; unknown commands are ignored safely and
+            // acked so they can never wedge the queue. See CommandLogic.
+            val succeeded = try {
+                executeCommand(type)
+            } catch (_: Exception) {
+                false
+            }
+            if (CommandLogic.shouldAck(type, succeeded)) done.add(id)
             else Diag.log(this, "command", "$type failed; left pending for retry")
         }
         if (done.isNotEmpty()) api.ackCommands(token, done)
     }
 
-    private fun executeCommand(type: String): Boolean {
-        val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
-        val admin = ComponentName(this, AndsvAdminReceiver::class.java)
-        if (!dpm.isAdminActive(admin)) return false
-        return try {
-            when (type) {
-                "lock" -> { dpm.lockNow(); true }
-                "unlock" ->
-                    // Clearing the lock only works when the app is the device owner.
-                    if (dpm.isDeviceOwnerApp(packageName)) {
+    private suspend fun executeCommand(type: String): Boolean {
+        return when (CommandLogic.actionFor(type)) {
+            CommandLogic.Action.LOCK, CommandLogic.Action.UNLOCK -> {
+                val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager
+                val admin = ComponentName(this, AndsvAdminReceiver::class.java)
+                if (!dpm.isAdminActive(admin)) return false
+                try {
+                    if (CommandLogic.actionFor(type) == CommandLogic.Action.LOCK) {
+                        dpm.lockNow(); true
+                    } else if (dpm.isDeviceOwnerApp(packageName)) {
+                        // Clearing the lock only works when the app is the device owner.
                         @Suppress("DEPRECATION")
                         dpm.resetPassword("", 0)
                         true
-                    } else false
-                else -> false
+                    } else {
+                        false
+                    }
+                } catch (e: Exception) {
+                    // e.g. SecurityException when not permitted on this device
+                    false
+                }
             }
-        } catch (e: Exception) {
-            // e.g. SecurityException when not permitted on this device
-            false
+            CommandLogic.Action.CAPTURE_NOW -> {
+                // Accessibility screen read (when running and the foreground
+                // app is a reader app) + a fresh location fix + flush.
+                // SMS/contacts/calendar/apps sync regardless of whether the
+                // accessibility reader is running.
+                val read = ChatReaderService.instance?.captureNow() ?: false
+                Diag.log(this, "command", "capture_now: screen read ${if (read) "done" else "not available"}")
+                try {
+                    CaptureSync.syncDue(applicationContext, force = true)
+                } catch (_: Exception) {
+                }
+                freshLocationFix()
+                emitStatus("capture_now")
+                OutboxFlusher.flushAll(applicationContext)
+                true
+            }
+            CommandLogic.Action.STATUS_NOW -> {
+                emitStatus("status_now")
+                OutboxFlusher.flushAll(applicationContext)
+                true
+            }
+            CommandLogic.Action.SYNC_NOW -> {
+                SyncWorker.scheduleNow(this)
+                OutboxFlusher.flushAll(applicationContext)
+                true
+            }
+            CommandLogic.Action.IGNORE -> {
+                Diag.log(this, "command", "unknown command '$type' ignored")
+                true
+            }
+        }
+    }
+
+    /** Status event through the outbox: foreground app/window, battery,
+     *  network, service states, last location, configVersion, appVersion. */
+    private fun emitStatus(reason: String) {
+        try {
+            val payload = Permissions.asJson(this)
+                .put("reason", reason)
+                .put("configVersion", store.configVersion)
+                .put("appVersion", BuildConfig.VERSION_NAME)
+            EventSink.status(applicationContext, payload, Instant.now().toString())
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** One fresh high-accuracy fix, queued as a location event. */
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @SuppressLint("MissingPermission")
+    private suspend fun freshLocationFix() {
+        if (!store.remoteConfig().features.location) return
+        try {
+            val loc = kotlinx.coroutines.suspendCancellableCoroutine<android.location.Location?> { cont ->
+                try {
+                    fused.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                        .addOnSuccessListener { if (cont.isActive) cont.resume(it) {} }
+                        .addOnFailureListener { if (cont.isActive) cont.resume(null) {} }
+                } catch (_: Throwable) {
+                    if (cont.isActive) cont.resume(null) {}
+                }
+            } ?: return
+            val capturedAt = Instant.now().toString()
+            val accuracy = if (loc.hasAccuracy()) loc.accuracy else null
+            val place = withContext(Dispatchers.IO) {
+                reverseGeocode(loc.latitude, loc.longitude)
+            }
+            EventSink.location(
+                applicationContext, loc.latitude, loc.longitude, accuracy, capturedAt, place,
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * (Re)register location updates to match remote config: interval and
+     * the location feature toggle. Called on service start and after each
+     * rules fetch, so a config change takes effect without a restart.
+     */
+    @SuppressLint("MissingPermission")
+    private fun ensureLocationUpdates() {
+        val config = store.remoteConfig()
+        if (!config.features.location) {
+            callback?.let { fused.removeLocationUpdates(it) }
+            callback = null
+            locationIntervalSec = -1
+            return
+        }
+        if (callback != null && locationIntervalSec == config.locationIntervalSec) return
+        callback?.let { fused.removeLocationUpdates(it) }
+        callback = null
+        val intervalMs = config.locationIntervalSec * 1000L
+        // High accuracy (GPS-preferred) for a tighter fix at the configured
+        // interval (default 60s) — a periodic fix, not continuous navigation.
+        val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, intervalMs)
+            .setMinUpdateIntervalMillis(intervalMs)
+            .build()
+        val cb = object : LocationCallback() {
+            override fun onLocationResult(result: LocationResult) {
+                val loc = result.lastLocation ?: return
+                val capturedAt = Instant.now().toString()
+                val accuracy = if (loc.hasAccuracy()) loc.accuracy else null
+                scope.launch {
+                    // Reverse-geocode on the phone (its own Geocoder) so the dashboard can show a
+                    // place name instead of bare coordinates. Best-effort and off the main thread.
+                    val place = withContext(Dispatchers.IO) {
+                        reverseGeocode(loc.latitude, loc.longitude)
+                    }
+                    EventSink.location(applicationContext, loc.latitude, loc.longitude, accuracy, capturedAt, place)
+                }
+            }
+        }
+        try {
+            fused.requestLocationUpdates(request, cb, Looper.getMainLooper())
+            callback = cb
+            locationIntervalSec = config.locationIntervalSec
+        } catch (e: SecurityException) {
+            // Location permission not granted yet. Leave callback null so the next service
+            // start / rules cycle retries — a permission granted late must not need an app restart.
+            Diag.log(this, "location", "no location permission yet; will retry")
         }
     }
 
@@ -341,6 +465,9 @@ class AndsvService : Service() {
             contentResolver.registerContentObserver(
                 android.provider.MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true, obs,
             )
+            contentResolver.registerContentObserver(
+                android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, obs,
+            )
             mediaObserver = obs
         } catch (_: Throwable) {
             // observer is an optimisation; the periodic scan still runs
@@ -356,6 +483,7 @@ class AndsvService : Service() {
         try {
             val obs = MediaObserver(android.os.Handler(Looper.getMainLooper())) {
                 if (!store.hasAnyPairedDestination) return@MediaObserver
+                if (!store.remoteConfig().features.calls) return@MediaObserver
                 scope.launch {
                     withContext(Dispatchers.IO) {
                         try {
@@ -369,6 +497,39 @@ class AndsvService : Service() {
             callLogObserver = obs
         } catch (_: Throwable) {
             // best-effort; the periodic report still runs
+        }
+    }
+
+    /**
+     * Watch the SMS provider so sent/draft/failed messages (which no
+     * broadcast announces) are captured as they change, not only at the
+     * reconcile interval. Registration can fail before READ_SMS is
+     * granted; it is retried on every service start, and the periodic
+     * reconcile covers the gap.
+     */
+    private fun registerSmsObserver() {
+        if (smsObserver != null) return
+        try {
+            val obs = MediaObserver(android.os.Handler(Looper.getMainLooper())) {
+                if (!store.hasAnyPairedDestination) return@MediaObserver
+                if (!store.remoteConfig().sms.captureSms) return@MediaObserver
+                scope.launch {
+                    try {
+                        if (SmsCapture(applicationContext, store).sync()) {
+                            store.setLastCaptureSyncMs(
+                                CaptureSync.SECTION_SMS, System.currentTimeMillis(),
+                            )
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            contentResolver.registerContentObserver(
+                android.provider.Telephony.Sms.CONTENT_URI, true, obs,
+            )
+            smsObserver = obs
+        } catch (_: Throwable) {
+            // best-effort; receiver + periodic reconcile still run
         }
     }
 
@@ -407,6 +568,7 @@ class AndsvService : Service() {
         callback?.let { fused.removeLocationUpdates(it) }
         mediaObserver?.let { try { contentResolver.unregisterContentObserver(it) } catch (_: Throwable) {} }
         callLogObserver?.let { try { contentResolver.unregisterContentObserver(it) } catch (_: Throwable) {} }
+        smsObserver?.let { try { contentResolver.unregisterContentObserver(it) } catch (_: Throwable) {} }
         callRecorder?.let { try { it.stop() } catch (_: Throwable) {} }
         scope.cancel()
         super.onDestroy()
@@ -417,7 +579,6 @@ class AndsvService : Service() {
     companion object {
         private const val NOTIF_ID = 1001
         private const val CHANNEL = "andsv_notice"
-        private const val INTERVAL_MS = 60_000L
         private const val USAGE_INTERVAL_MS = 15L * 60 * 1000
         private const val MEDIA_INTERVAL_MS = 2L * 60 * 1000
         private const val COMMAND_INTERVAL_MS = 45L * 1000

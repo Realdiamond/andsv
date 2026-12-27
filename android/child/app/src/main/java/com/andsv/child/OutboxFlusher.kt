@@ -38,7 +38,10 @@ object OutboxFlusher {
             // A destination removed from the signed list stops sending at once,
             // even if this flush started from an older snapshot.
             if (!store.isCurrentDestination(destination)) return true
-            val rows = outbox.peek(100)
+            // Batch size from remote config (default 100, clamped >= 1 so
+            // config can never block queue drain).
+            val batchSize = store.remoteConfig().uploadBatchSize
+            val rows = outbox.peek(batchSize)
             if (rows.isEmpty()) return true
             val events = JSONArray()
             for (r in rows) {
@@ -63,12 +66,16 @@ object OutboxFlusher {
                 outbox.delete(done.map { it.id })
                 // Call-log confirmation is main-only: the marker guards re-reading the
                 // phone call log for the main record, so mirror acceptance must not move it.
-                if (destination.primary) store.confirmCallUploads(accepted)
+                // Same for SMS/contacts/calendar/apps confirmed state.
+                if (destination.primary) {
+                    store.confirmCallUploads(accepted)
+                    store.confirmCaptureUploads(accepted)
+                }
                 if (done.size < rows.size) {
                     Diag.log(context, label, "server accepted ${done.size}/${rows.size} event(s); rest kept queued", destination.id)
                     return false
                 }
-                if (rows.size < 100) return true
+                if (rows.size < batchSize) return true
             } else {
                 if (result.error == "invalid_device_token" &&
                     store.destinations().any { it.id != destination.id && it.isPaired }

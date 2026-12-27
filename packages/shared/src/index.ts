@@ -15,7 +15,10 @@ export type EventKind =
   | "control" // a remote-control session marker
   | "status" // heartbeat / battery / app-health
   | "geofence" // entered/left a safe zone (derived from locations, server-side)
-  | "media"; // a captured file (photo, voice note, call recording) stored in object storage
+  | "media" // a captured file (photo, voice note, call recording) stored in object storage
+  | "contact" // address-book entry snapshot / change / removal
+  | "calendar" // calendar event instance snapshot / change / removal
+  | "apps"; // installed-apps inventory snapshot
 
 export const EVENT_KINDS: readonly EventKind[] = [
   "location",
@@ -27,6 +30,9 @@ export const EVENT_KINDS: readonly EventKind[] = [
   "status",
   "geofence",
   "media",
+  "contact",
+  "calendar",
+  "apps",
 ] as const;
 
 export function isEventKind(value: string): value is EventKind {
@@ -43,6 +49,9 @@ const SENSITIVE_KINDS: ReadonlySet<EventKind> = new Set<EventKind>([
   "call",
   "geofence",
   "media",
+  "contact",
+  "calendar",
+  "apps",
 ]);
 
 export function isSensitiveKind(kind: EventKind): boolean {

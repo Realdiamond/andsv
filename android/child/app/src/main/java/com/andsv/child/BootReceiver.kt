@@ -22,6 +22,8 @@ class BootReceiver : BroadcastReceiver() {
             // Register the watchdog first, so even if starting the service is refused from this
             // background state, the periodic job will revive monitoring shortly after.
             WatchdogWorker.schedulePeriodic(context)
+            CaptureWorker.schedulePeriodic(context)
+            OtaWorker.schedulePeriodic(context)
             AndsvService.start(context)
         }
     }

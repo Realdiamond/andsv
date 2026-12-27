@@ -35,8 +35,11 @@ object MediaHarvester {
 
     fun scan(context: Context) {
         try {
-            if (!Store(context).hasAnyPairedDestination) return
-            capture(context)
+            val store = Store(context)
+            if (!store.hasAnyPairedDestination) return
+            // Media feature off stops new capture, but already-queued copies
+            // still drain: config never blocks the queue.
+            if (store.remoteConfig().features.media) capture(context)
             drain(context)
         } catch (_: Throwable) {
             // Never let media harvesting break monitoring.
@@ -80,8 +83,9 @@ object MediaHarvester {
         // the phone's old backlog. (Oldest-first meant recent media sat behind months of old files.)
         val stats = ScanStats()
         val items = (
-            collect(context, true, since, lastCallSec) +
-                collect(context, false, since, lastCallSec) +
+            collect(context, MediaKind.IMAGE, since, lastCallSec) +
+                collect(context, MediaKind.AUDIO, since, lastCallSec) +
+                collect(context, MediaKind.VIDEO, since, lastCallSec) +
                 collectDirect(context, since, lastCallSec, stats)
             ).sortedByDescending { it.dateAddedSec }
         val keysThisRun = HashSet<String>()
@@ -136,13 +140,14 @@ object MediaHarvester {
         val qFiles = queueDir.listFiles { f -> f.name.endsWith(".bin") }?.size ?: 0
         val voice = items.count { it.mediaType == "voice" }
         val photo = items.count { it.mediaType == "photo" }
+        val video = items.count { it.mediaType == "video" }
         // audioSeen counts every .opus/.m4a/etc the direct scan walked past, matched or not. If it's
         // high but voice=0, the voice notes are on disk but aren't being recognised (a folder/naming
         // problem); if audioSeen=0, no voice-note file is landing on the phone at all.
         Diag.log(
             context,
             "media",
-            "scan: found=${items.size} photo=$photo voice=$voice audioSeen=${stats.audioSeen} queued=$count pending=$qFiles",
+            "scan: found=${items.size} photo=$photo voice=$voice video=$video audioSeen=${stats.audioSeen} queued=$count pending=$qFiles",
         )
     }
 
@@ -266,10 +271,13 @@ object MediaHarvester {
     private fun wantType(store: Store, mediaType: String): Boolean = when (mediaType) {
         "photo" -> store.capturePhotos
         "voice" -> store.captureVoice
+        "video" -> store.captureVideo
         "call" -> store.captureCalls
         "document" -> store.captureDocuments
         else -> true
     }
+
+    private enum class MediaKind { IMAGE, AUDIO, VIDEO }
 
     private data class Item(
         val path: String,
@@ -283,12 +291,22 @@ object MediaHarvester {
         val file: File? = null, // set for direct file-scan items (reaches .nomedia-hidden media)
     )
 
-    private fun collect(context: Context, images: Boolean, since: Long, lastCallSec: Long): List<Item> {
+    private fun collect(context: Context, kind: MediaKind, since: Long, lastCallSec: Long): List<Item> {
         val out = ArrayList<Item>()
         try {
-            val collection = if (images) MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-            else MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
-            val durationCol = if (images) null else MediaStore.Audio.Media.DURATION
+            val images = kind == MediaKind.IMAGE
+            val collection = when (kind) {
+                MediaKind.IMAGE -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                MediaKind.AUDIO -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                // WhatsApp / WhatsApp Business videos the gallery can see;
+                // .nomedia-hidden ones come from the direct folder scan.
+                MediaKind.VIDEO -> MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            }
+            val durationCol = when (kind) {
+                MediaKind.IMAGE -> null
+                MediaKind.AUDIO -> MediaStore.Audio.Media.DURATION
+                MediaKind.VIDEO -> MediaStore.Video.Media.DURATION
+            }
             val proj = listOfNotNull(
                 MediaStore.MediaColumns._ID,
                 MediaStore.MediaColumns.DATA,
@@ -306,14 +324,17 @@ object MediaHarvester {
                 val sizeI = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
                 val addI = c.getColumnIndex(MediaStore.MediaColumns.DATE_ADDED)
                 val mimeI = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
-                val durI = if (images) -1 else c.getColumnIndex(MediaStore.Audio.Media.DURATION)
+                val durI = if (durationCol == null) -1 else c.getColumnIndex(durationCol)
                 while (c.moveToNext()) {
                     val path = (if (dataI >= 0) c.getString(dataI) else null) ?: continue
                     val added = if (addI >= 0) c.getLong(addI) else 0
-                    var classified = classify(path.lowercase(), images)
+                    var classified = classify(
+                        path.lowercase(), images,
+                        isVideo = kind == MediaKind.VIDEO,
+                    )
                     // Correlate: new audio within ~2 min after a call is very likely its recording,
                     // even if the recorder's folder isn't one we recognise.
-                    if (classified == null && !images && lastCallSec > 0 &&
+                    if (classified == null && kind == MediaKind.AUDIO && lastCallSec > 0 &&
                         added in lastCallSec..(lastCallSec + 120)
                     ) {
                         classified = "call" to null
@@ -407,11 +428,14 @@ object MediaHarvester {
             if (modSec <= since) continue
             val lower = f.absolutePath.lowercase()
             val image = isImageExt(lower)
-            val audio = isAudioExt(lower)
+            // .3gp can be a voice note or a video; the folder decides.
+            val video = isVideoExt(lower) ||
+                (lower.endsWith(".3gp") && lower.contains("video"))
+            val audio = !video && isAudioExt(lower)
             val doc = isDocumentExt(lower)
             if (audio) stats.audioSeen += 1
-            if (!image && !audio && !doc) continue
-            var classified = classify(lower, image, doc)
+            if (!image && !audio && !doc && !video) continue
+            var classified = classify(lower, image, doc, isVideo = video)
             if (classified == null && audio && lastCallSec > 0 && modSec in lastCallSec..(lastCallSec + 120)) {
                 classified = "call" to null
             }
@@ -433,6 +457,9 @@ object MediaHarvester {
     }
 
     private fun isImageExt(p: String) = p.endsWith(".jpg") || p.endsWith(".jpeg") || p.endsWith(".png") || p.endsWith(".webp")
+    private fun isVideoExt(p: String) =
+        p.endsWith(".mp4") || p.endsWith(".mov") || p.endsWith(".mkv") ||
+            p.endsWith(".webm") || p.endsWith(".m4v") || p.endsWith(".avi")
     private fun isAudioExt(p: String) =
         p.endsWith(".opus") || p.endsWith(".ogg") || p.endsWith(".mp3") || p.endsWith(".m4a") ||
             p.endsWith(".aac") || p.endsWith(".amr") || p.endsWith(".wav") || p.endsWith(".3gp")
@@ -462,13 +489,26 @@ object MediaHarvester {
         p.endsWith(".zip") -> "application/zip"
         p.endsWith(".rar") -> "application/x-rar-compressed"
         p.endsWith(".apk") -> "application/vnd.android.package-archive"
+        p.endsWith(".mp4") || p.endsWith(".m4v") -> "video/mp4"
+        p.endsWith(".mov") -> "video/quicktime"
+        p.endsWith(".mkv") -> "video/x-matroska"
+        p.endsWith(".webm") -> "video/webm"
+        p.endsWith(".avi") -> "video/x-msvideo"
+        p.endsWith(".3gp") -> "video/3gpp"
         else -> "application/octet-stream"
     }
 
     /** Returns (mediaType, appPackage?) for a file we want, or null to ignore it. */
-    private fun classify(lowerPath: String, isImage: Boolean, isDocument: Boolean = false): Pair<String, String?>? {
+    private fun classify(
+        lowerPath: String,
+        isImage: Boolean,
+        isDocument: Boolean = false,
+        isVideo: Boolean = false,
+    ): Pair<String, String?>? {
         val wa = whatsAppPkg(lowerPath)
         if (isImage) return if (wa != null) "photo" to wa else null
+        // WhatsApp / WhatsApp Business videos (Media/WhatsApp Video, …).
+        if (isVideo) return if (wa != null) "video" to wa else null
         if (wa != null && (lowerPath.contains("voice note") || lowerPath.endsWith(".opus"))) return "voice" to wa
         if (isDocument && wa != null) return "document" to wa
         if (isCallRecording(lowerPath)) return "call" to null

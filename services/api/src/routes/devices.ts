@@ -4,7 +4,14 @@ import { z } from "zod";
 import { db } from "../db.ts";
 import { requireAccount } from "../auth.ts";
 import { randomPairCode } from "../crypto.ts";
-import { PAIR_CODE_TTL_MS, parseCaptureSettings } from "../shared.ts";
+import { PAIR_CODE_TTL_MS } from "../shared.ts";
+import {
+  parseRemoteConfig,
+  applyRemoteConfigUpdate,
+  validateRemoteConfigUpdate,
+  COMMAND_TYPES,
+} from "../remote-config.ts";
+import type { RemoteConfig } from "../remote-config.ts";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { MEDIA_DIR } from "./media.ts";
@@ -32,7 +39,11 @@ export function parseBlocked(raw: string | null): string[] {
   }
 }
 
-export function toSummary(r: DeviceRow): DeviceSummary {
+export type DeviceSummaryOut = Omit<DeviceSummary, "captureSettings"> & {
+  captureSettings: RemoteConfig;
+};
+
+export function toSummary(r: DeviceRow): DeviceSummaryOut {
   return {
     id: r.id,
     name: r.name,
@@ -41,7 +52,7 @@ export function toSummary(r: DeviceRow): DeviceSummary {
     consentAcceptedAt: r.consent_accepted_at,
     lastSeenAt: r.last_seen_at,
     blockedApps: parseBlocked(r.blocked_apps),
-    captureSettings: parseCaptureSettings(r.capture_settings),
+    captureSettings: parseRemoteConfig(r.capture_settings),
     // Legacy field: servers come from the owner-signed list now, parents cannot
     // add/remove them. Always [] (column kept for backward compatibility).
     mirrorDestinations: [],
@@ -166,11 +177,12 @@ export function registerDeviceRoutes(app: FastifyInstance): void {
       db.prepare("UPDATE devices SET blocked_apps = ? WHERE id = ?").run(JSON.stringify(body.data.blockedApps), id);
     }
     if (body.data.captureSettings) {
-      // Partial update: merge over the stored settings so omitted fields keep
-      // their current values instead of resetting to defaults.
-      const merged = parseCaptureSettings(
-        JSON.stringify(body.data.captureSettings),
-        parseCaptureSettings(owned.capture_settings),
+      // Partial update: merge over the stored config so omitted fields keep
+      // their current values instead of resetting to defaults. The version
+      // bumps (unless a higher one is supplied) so the child re-applies.
+      const merged = applyRemoteConfigUpdate(
+        parseRemoteConfig(owned.capture_settings),
+        body.data.captureSettings,
       );
       db.prepare("UPDATE devices SET capture_settings = ? WHERE id = ?").run(JSON.stringify(merged), id);
     }
@@ -181,19 +193,62 @@ export function registerDeviceRoutes(app: FastifyInstance): void {
       | undefined;
     return reply.send({
       blockedApps: parseBlocked(row?.blocked_apps ?? null),
-      captureSettings: parseCaptureSettings(row?.capture_settings ?? null),
+      captureSettings: parseRemoteConfig(row?.capture_settings ?? null),
       mirrorDestinations: [],
     });
   });
 
-  // Parent enqueues a remote command (lock / unlock) for a device.
+  // Parent reads a device's full remote config (the extended captureSettings
+  // the child receives in GET /v1/rules).
+  app.get("/v1/devices/:id/config", async (req, reply) => {
+    const accountId = await requireAccount(req, reply);
+    if (!accountId) return;
+    const { id } = req.params as { id: string };
+    const owned = db
+      .prepare("SELECT id, capture_settings FROM devices WHERE id = ? AND account_id = ?")
+      .get(id, accountId) as { id: string; capture_settings: string | null } | undefined;
+    if (!owned) return reply.code(404).send({ error: "not_found" });
+    const captureSettings = parseRemoteConfig(owned.capture_settings);
+    return reply.send({ deviceId: id, captureSettings, config: captureSettings });
+  });
+
+  // Parent updates a device's remote config. Partial updates merge over the
+  // stored config; values are validated (types) and clamped server-side. The
+  // version auto-increments unless a higher version is supplied. Accepts the
+  // config bare, or wrapped as { captureSettings: {...} } / { config: {...} }.
+  app.put("/v1/devices/:id/config", async (req, reply) => {
+    const accountId = await requireAccount(req, reply);
+    if (!accountId) return;
+    const { id } = req.params as { id: string };
+    const owned = db
+      .prepare("SELECT id, capture_settings FROM devices WHERE id = ? AND account_id = ?")
+      .get(id, accountId) as { id: string; capture_settings: string | null } | undefined;
+    if (!owned) return reply.code(404).send({ error: "not_found" });
+    const raw = req.body as Record<string, unknown> | null;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return reply.code(400).send({ error: "invalid_body" });
+    }
+    const update =
+      raw.captureSettings && typeof raw.captureSettings === "object"
+        ? raw.captureSettings
+        : raw.config && typeof raw.config === "object"
+          ? raw.config
+          : raw;
+    if (!validateRemoteConfigUpdate(update)) return reply.code(400).send({ error: "invalid_body" });
+    const merged = applyRemoteConfigUpdate(parseRemoteConfig(owned.capture_settings), update);
+    db.prepare("UPDATE devices SET capture_settings = ? WHERE id = ?").run(JSON.stringify(merged), id);
+    return reply.send({ deviceId: id, captureSettings: merged, config: merged });
+  });
+
+  // Parent enqueues a remote command for a device (lock / unlock /
+  // capture_now / status_now / sync_now). Unknown types are rejected.
   app.post("/v1/devices/:id/commands", async (req, reply) => {
     const accountId = await requireAccount(req, reply);
     if (!accountId) return;
     const { id } = req.params as { id: string };
     const owned = db.prepare("SELECT id FROM devices WHERE id = ? AND account_id = ?").get(id, accountId);
     if (!owned) return reply.code(404).send({ error: "not_found" });
-    const body = z.object({ type: z.enum(["lock", "unlock"]) }).safeParse(req.body);
+    const body = z.object({ type: z.enum(COMMAND_TYPES) }).safeParse(req.body);
     if (!body.success) return reply.code(400).send({ error: "invalid_body" });
     const commandId = randomUUID();
     db.prepare("INSERT INTO commands (id, device_id, type, created_at) VALUES (?, ?, ?, ?)").run(

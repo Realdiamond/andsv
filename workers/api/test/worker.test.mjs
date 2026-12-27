@@ -105,10 +105,26 @@ test("partial capture-settings update keeps other stored values", async () => {
   assert.equal((await put({ mediaWifiOnly: false, capturePhotos: false, captureVoice: false, maxMediaMb: 5 })).status, 200);
   const partial = await put({ captureCalls: false });
   assert.equal(partial.status, 200);
-  assert.deepEqual((await json(partial)).captureSettings, {
-    mediaWifiOnly: false, capturePhotos: false, captureVoice: false,
-    captureCalls: false, captureDocuments: true, limitMediaSize: true, maxMediaMb: 5,
-  });
+  // Extended config: legacy flat media fields still mirror `media`, the new
+  // sections carry defaults, and each PUT bumps the version.
+  const cs = (await json(partial)).captureSettings;
+  assert.equal(cs.version, 2);
+  assert.deepEqual(
+    {
+      mediaWifiOnly: cs.mediaWifiOnly, capturePhotos: cs.capturePhotos,
+      captureVoice: cs.captureVoice, captureCalls: cs.captureCalls,
+      captureDocuments: cs.captureDocuments, limitMediaSize: cs.limitMediaSize,
+      maxMediaMb: cs.maxMediaMb,
+    },
+    {
+      mediaWifiOnly: false, capturePhotos: false, captureVoice: false,
+      captureCalls: false, captureDocuments: true, limitMediaSize: true, maxMediaMb: 5,
+    },
+  );
+  assert.equal(cs.media.captureCalls, false);
+  assert.equal(cs.media.maxMediaMb, 5);
+  assert.equal(cs.notifications.filteringEnabled, false);
+  assert.equal(cs.upload.batchSize, 100);
 });
 
 test("media upload is stored in R2 and streamed back to the parent", async () => {
@@ -738,6 +754,11 @@ test("D1 traffic freeze: every guarded route is refused before touching D1", asy
     await frozen(await r2(`/v1/devices/${deviceId}/events`, { token: accountToken }));
     await frozen(await r2("/v1/rules", { token: deviceToken }));
     await frozen(await r2("/v1/commands", { token: deviceToken }));
+    // Remote config and OTA manifest routes are guarded the same way.
+    await frozen(await r2("/v1/app-update?app=child", { token: deviceToken }));
+    await frozen(await r2("/v1/app-update", { method: "PUT", token: accountToken, body: {} }));
+    await frozen(await r2(`/v1/devices/${deviceId}/config`, { token: accountToken }));
+    await frozen(await r2(`/v1/devices/${deviceId}/config`, { method: "PUT", token: accountToken, body: {} }));
     // Health and the signed server list stay up.
     assert.equal((await r2("/health")).status, 200);
     assert.equal((await r2("/v1/server-list")).status, 200);
@@ -1396,4 +1417,287 @@ test("R2 hold: empty batch rejected, 100-event batch held, duplicate batch dedup
     assert.equal((await json(refused)).error, "media_unavailable");
     assert.equal((await db3.prepare("SELECT COUNT(*) c FROM events WHERE device_id = ?").bind(deviceId).first()).c, 0);
   } finally { await mf3.dispose(); }
+});
+
+test("remote config: defaults, PUT merge/clamp/version, rules delivery, validation, auth", async () => {
+  const { accountToken, deviceId, deviceToken } = await setup();
+  const got = await req(`/v1/devices/${deviceId}/config`, { token: accountToken });
+  assert.equal(got.status, 200);
+  const cs0 = (await json(got)).captureSettings;
+  assert.equal(cs0.version, 0);
+  assert.deepEqual(cs0.notifications, {
+    filteringEnabled: false, allApps: true, apps: [],
+    captureSummaries: true, captureGeneric: true, dedupWindowMs: 2000,
+  });
+  assert.deepEqual(cs0.reader, { apps: [] });
+  assert.equal(cs0.media.captureVideo, true);
+  assert.equal(cs0.location.intervalSec, 60);
+  assert.equal(cs0.upload.batchSize, 100);
+  assert.equal(cs0.mediaWifiOnly, cs0.media.mediaWifiOnly); // legacy flat mirror
+  assert.equal(cs0.maxMediaMb, cs0.media.maxMediaMb);
+
+  const put = (body, token = accountToken) =>
+    req(`/v1/devices/${deviceId}/config`, { method: "PUT", token, body });
+  const first = await put({
+    notifications: { filteringEnabled: true, apps: ["com.whatsapp", "com.whatsapp", " com.snapchat "], dedupWindowMs: 999999 },
+    media: { captureVideo: false, maxMediaMb: 500 },
+    upload: { batchSize: 9999 },
+    location: { intervalSec: 1 },
+  });
+  assert.equal(first.status, 200);
+  const cs = (await json(first)).captureSettings;
+  assert.equal(cs.version, 1);
+  assert.deepEqual(cs.notifications.apps, ["com.whatsapp", "com.snapchat"]);
+  assert.equal(cs.notifications.dedupWindowMs, 60000); // clamped
+  assert.equal(cs.media.captureVideo, false);
+  assert.equal(cs.captureVideo, false); // flat mirror
+  assert.equal(cs.media.maxMediaMb, 100); // hard cap
+  assert.equal(cs.upload.batchSize, 200); // batch endpoint max
+  assert.equal(cs.location.intervalSec, 10); // clamped up
+  assert.equal(cs.media.capturePhotos, true); // untouched keeps value
+  assert.equal(cs.watchdog.alertAfterMin, 30);
+
+  // Lower/equal supplied version still auto-increments; higher is kept.
+  const second = await put({ version: 1, features: { usage: false } });
+  assert.equal((await json(second)).captureSettings.version, 2);
+  const third = await put({ captureSettings: { version: 10, reader: { apps: ["com.whatsapp"] } } });
+  const cs3 = (await json(third)).captureSettings;
+  assert.equal(cs3.version, 10);
+  assert.deepEqual(cs3.reader.apps, ["com.whatsapp"]);
+  assert.equal(cs3.features.usage, false);
+
+  // Device sees the same config in /v1/rules.
+  const rules = await req("/v1/rules", { token: deviceToken });
+  assert.equal(rules.status, 200);
+  const rulesCs = (await json(rules)).captureSettings;
+  assert.equal(rulesCs.version, 10);
+  assert.equal(rulesCs.notifications.filteringEnabled, true);
+
+  // Validation + auth.
+  assert.equal((await put({ notifications: { filteringEnabled: "yes" } })).status, 400);
+  assert.equal((await put({ notifications: { apps: [42] } })).status, 400);
+  assert.equal((await put({ upload: { batchSize: "100" } })).status, 400);
+  assert.equal((await put({ version: -1 })).status, 400);
+  assert.equal((await put({}, deviceToken)).status, 401);
+  assert.equal((await req(`/v1/devices/${deviceId}/config`)).status, 401);
+  const other = await setup();
+  assert.equal((await req(`/v1/devices/${deviceId}/config`, { token: other.accountToken })).status, 404);
+});
+
+test("commands capture_now/status_now/sync_now accepted and delivered; unknown rejected", async () => {
+  const { accountToken, deviceId, deviceToken } = await setup();
+  for (const type of ["capture_now", "status_now", "sync_now", "lock"]) {
+    const enq = await req(`/v1/devices/${deviceId}/commands`, { method: "POST", token: accountToken, body: { type } });
+    assert.equal(enq.status, 201, type);
+    assert.equal((await json(enq)).type, type);
+  }
+  const bad = await req(`/v1/devices/${deviceId}/commands`, { method: "POST", token: accountToken, body: { type: "wipe" } });
+  assert.equal(bad.status, 400);
+  const fetched = await req("/v1/commands", { token: deviceToken });
+  assert.deepEqual(
+    (await json(fetched)).commands.map((c) => c.type),
+    ["capture_now", "status_now", "sync_now", "lock"],
+  );
+});
+
+test("OTA manifest: 204 when none, parent PUT validates, device GET serves it", async () => {
+  const { accountToken, deviceToken } = await setup();
+  assert.equal((await req("/v1/app-update?app=child", { token: deviceToken })).status, 204);
+  assert.equal((await req("/v1/app-update?app=child")).status, 401);
+  assert.equal((await req("/v1/app-update?app=parent", { token: deviceToken })).status, 404);
+
+  const manifest = {
+    versionCode: 42,
+    versionName: "0.9.1",
+    url: "https://example.com/andsv-child-42.apk",
+    sha256: "A".repeat(64),
+    signature: "c2lnbmF0dXJlLXBsYWNlaG9sZGVyLWZvci10ZXN0cw==",
+    notes: "Notification capture fix",
+  };
+  assert.equal((await req("/v1/app-update", { method: "PUT", token: deviceToken, body: manifest })).status, 401);
+  const put = await req("/v1/app-update", { method: "PUT", token: accountToken, body: manifest });
+  assert.equal(put.status, 200);
+  const putBody = await json(put);
+  assert.equal(putBody.app, "child");
+  assert.equal(putBody.sha256, "a".repeat(64)); // normalized lowercase
+
+  const got = await req("/v1/app-update?app=child", { token: deviceToken });
+  assert.equal(got.status, 200);
+  const gotBody = await json(got);
+  assert.equal(gotBody.versionCode, 42);
+  assert.equal(gotBody.url, manifest.url);
+  assert.equal(gotBody.signature, manifest.signature);
+  assert.ok(gotBody.updatedAt);
+
+  for (const badBody of [
+    { ...manifest, url: "http://example.com/x.apk" },
+    { ...manifest, sha256: "xyz" },
+    { ...manifest, versionCode: 0 },
+    { ...manifest, versionCode: 1.5 },
+    { ...manifest, signature: "" },
+    { ...manifest, app: "parent" },
+  ]) {
+    const res = await req("/v1/app-update", { method: "PUT", token: accountToken, body: badBody });
+    assert.equal(res.status, 400, JSON.stringify(badBody));
+  }
+  const still = await req("/v1/app-update?app=child", { token: deviceToken });
+  assert.equal((await json(still)).versionCode, 42);
+});
+
+test("status payload passes through opaque: configVersion/appVersion/foreground kept", async () => {
+  const { accountToken, deviceId, deviceToken } = await setup();
+  const payload = {
+    configVersion: 10, appVersion: "0.9.1", foregroundApp: "com.whatsapp",
+    foregroundSince: "2026-12-27T10:00:00.000Z", battery: 0.8,
+  };
+  const posted = await req("/v1/events", {
+    method: "POST", token: deviceToken,
+    body: { kind: "status", capturedAt: new Date().toISOString(), payload },
+  });
+  assert.equal(posted.status, 201);
+  const read = await req(`/v1/devices/${deviceId}/events?kind=status`, { token: accountToken });
+  assert.deepEqual((await json(read)).events[0].payload, payload);
+});
+
+test("sms/contacts/calendar/apps config: defaults ON, toggle/clamp, partial merge, validation", async () => {
+  const { accountToken, deviceId, deviceToken } = await setup();
+  const got = await req(`/v1/devices/${deviceId}/config`, { token: accountToken });
+  assert.equal(got.status, 200);
+  const cs0 = (await json(got)).captureSettings;
+  assert.deepEqual(cs0.sms, { captureSms: true, backfillLimit: 5000, reconcileIntervalMin: 60 });
+  assert.deepEqual(cs0.contacts, { captureContacts: true, syncIntervalMin: 360 });
+  assert.deepEqual(cs0.calendar, { captureCalendar: true, syncIntervalMin: 360, pastDays: 30, futureDays: 90 });
+  assert.deepEqual(cs0.apps, { captureInstalledApps: true, syncIntervalMin: 1440 });
+
+  const put = (body) => req(`/v1/devices/${deviceId}/config`, { method: "PUT", token: accountToken, body });
+  const first = await put({
+    sms: { captureSms: false, backfillLimit: 999999, reconcileIntervalMin: 1 },
+    calendar: { pastDays: -5, futureDays: 9999, syncIntervalMin: 1 },
+  });
+  assert.equal(first.status, 200);
+  const cs = (await json(first)).captureSettings;
+  assert.deepEqual(cs.sms, { captureSms: false, backfillLimit: 50000, reconcileIntervalMin: 5 }); // clamped
+  assert.deepEqual(cs.calendar, { captureCalendar: true, syncIntervalMin: 15, pastDays: 0, futureDays: 730 });
+  // Untouched new sections and old sections keep their values.
+  assert.deepEqual(cs.contacts, { captureContacts: true, syncIntervalMin: 360 });
+  assert.deepEqual(cs.apps, { captureInstalledApps: true, syncIntervalMin: 1440 });
+  assert.equal(cs.notifications.allApps, true);
+  assert.equal(cs.media.capturePhotos, true);
+
+  const second = await put({
+    contacts: { captureContacts: false, syncIntervalMin: 999999 },
+    apps: { captureInstalledApps: false, syncIntervalMin: 1 },
+    sms: { backfillLimit: 0 },
+  });
+  const cs2 = (await json(second)).captureSettings;
+  assert.deepEqual(cs2.contacts, { captureContacts: false, syncIntervalMin: 10080 }); // clamped
+  assert.deepEqual(cs2.apps, { captureInstalledApps: false, syncIntervalMin: 60 }); // clamped up
+  assert.equal(cs2.sms.backfillLimit, 0);
+  assert.equal(cs2.sms.captureSms, false); // preserved from first PUT
+  assert.equal(cs2.calendar.futureDays, 730); // preserved
+
+  // Wrong types are rejected, like the existing sections.
+  for (const bad of [
+    { sms: { captureSms: "yes" } },
+    { sms: { backfillLimit: "5000" } },
+    { contacts: { syncIntervalMin: "360" } },
+    { calendar: true },
+    { calendar: { pastDays: "30" } },
+    { apps: { captureInstalledApps: 1 } },
+  ]) {
+    assert.equal((await put(bad)).status, 400, JSON.stringify(bad));
+  }
+
+  // Delivered to the child via /v1/rules captureSettings.
+  const rules = await req("/v1/rules", { token: deviceToken });
+  const rulesCs = (await json(rules)).captureSettings;
+  assert.deepEqual(rulesCs.sms, cs2.sms);
+  assert.deepEqual(rulesCs.contacts, cs2.contacts);
+  assert.deepEqual(rulesCs.calendar, cs2.calendar);
+  assert.deepEqual(rulesCs.apps, cs2.apps);
+});
+
+test("ingest sms/contact/calendar/apps: stored, source-tagged, filtered, deduped", async () => {
+  const { accountToken, deviceId, deviceToken } = await setup();
+  const post = async (body) => {
+    const res = await req("/v1/events", { method: "POST", token: deviceToken, body });
+    assert.equal(res.status, 201);
+    return json(res);
+  };
+  const now = new Date().toISOString();
+  const smsPayload = { source: "sms", app: "SMS", conversation: "+234800", sender: "+234800", direction: "in", text: "hello sms", appTime: "2026-12-27T09:00:00.000Z" };
+  const first = await post({ kind: "message", capturedAt: now, clientId: "sms-1", payload: smsPayload });
+  assert.equal(first.deduped, false);
+  // Reconcile repeat (no clientId) collapses on the content fingerprint.
+  const repeat = await post({ kind: "message", capturedAt: now, payload: smsPayload });
+  assert.equal(repeat.deduped, true);
+  assert.equal(repeat.id, first.id);
+  // Provider-shaped SMS (address/body/date/id) dedups the same way.
+  const provider = { source: "sms", smsId: 42, address: "+234900", body: "provider shape", date: 1766826000000 };
+  assert.equal((await post({ kind: "message", capturedAt: now, payload: provider })).deduped, false);
+  assert.equal((await post({ kind: "message", capturedAt: now, payload: provider })).deduped, true);
+  // A distinct SMS (same sender/text, later time) is kept.
+  assert.equal(
+    (await post({ kind: "message", capturedAt: now, payload: { ...smsPayload, appTime: "2026-12-27T10:00:00.000Z" } })).deduped,
+    false,
+  );
+
+  const contact = { source: "contacts", contactId: "c1", name: "Ada", phones: ["+234801"] };
+  assert.equal((await post({ kind: "contact", capturedAt: now, payload: contact })).deduped, false);
+  // Unchanged re-sync (only the sync timestamp differs) collapses.
+  assert.equal((await post({ kind: "contact", capturedAt: now, payload: { ...contact, syncedAt: now } })).deduped, true);
+  // An edited contact stores as a new row.
+  assert.equal((await post({ kind: "contact", capturedAt: now, payload: { ...contact, phones: ["+234802"] } })).deduped, false);
+  // Top-level source tag is accepted too.
+  assert.equal((await post({ kind: "contact", capturedAt: now, source: "contacts", payload: { contactId: "c2", name: "Bola" } })).deduped, false);
+
+  const cal = { source: "calendar", eventId: "e1", title: "Dentist", start: "2026-12-28T09:00:00.000Z", end: "2026-12-28T10:00:00.000Z" };
+  assert.equal((await post({ kind: "calendar", capturedAt: now, payload: cal })).deduped, false);
+  assert.equal((await post({ kind: "calendar", capturedAt: now, payload: cal })).deduped, true);
+  assert.equal((await post({ kind: "calendar", capturedAt: now, payload: { ...cal, title: "Dentist (moved)" } })).deduped, false);
+
+  const snapshot = { source: "installed", apps: [{ package: "com.example.a", label: "A" }], hash: "h1" };
+  assert.equal((await post({ kind: "apps", capturedAt: now, payload: snapshot })).deduped, false);
+  assert.equal((await post({ kind: "apps", capturedAt: now, payload: snapshot })).deduped, true);
+  // No source sent at all: canonical "installed" is stored anyway.
+  assert.equal((await post({ kind: "apps", capturedAt: now, payload: { apps: [{ package: "com.example.b" }], hash: "h2" } })).deduped, false);
+
+  // Batch ingest dedups the new kinds against stored rows too.
+  const batch = await req("/v1/events/batch", {
+    method: "POST", token: deviceToken,
+    body: { events: [
+      { kind: "message", capturedAt: now, payload: smsPayload },
+      { kind: "contact", capturedAt: now, payload: contact },
+      { kind: "apps", capturedAt: now, payload: snapshot },
+      { kind: "calendar", capturedAt: now, payload: { ...cal, eventId: "e2", title: "Flight" } },
+    ] },
+  });
+  assert.equal(batch.status, 201);
+  const batchBody = await json(batch);
+  assert.equal(batchBody.accepted, 4);
+  assert.equal(batchBody.stored, 1); // only the new calendar event
+
+  const read = async (qs) => {
+    const res = await req(`/v1/devices/${deviceId}/events?${qs}`, { token: accountToken });
+    assert.equal(res.status, 200, qs);
+    return (await json(res)).events;
+  };
+  assert.equal((await read("kind=message&source=sms")).length, 3);
+  assert.equal((await read("source=sms")).length, 3);
+  assert.equal((await read("kind=message&source=sms&app=SMS")).length, 2);
+  assert.equal((await read("kind=contact")).length, 3);
+  assert.equal((await read("kind=contact&source=contacts")).length, 3);
+  assert.equal((await read("kind=calendar&source=calendar")).length, 3);
+  const appEvents = await read("kind=apps&source=installed");
+  assert.equal(appEvents.length, 2);
+  assert.deepEqual(appEvents.map((e) => e.payload.hash).sort(), ["h1", "h2"]);
+
+  // Sync endpoint filters the same way and exposes the source tag.
+  const sync = await req(`/v1/devices/${deviceId}/sync?kind=contact&limit=100`, { token: accountToken });
+  assert.equal(sync.status, 200);
+  const syncEvents = (await json(sync)).events;
+  assert.equal(syncEvents.length, 3);
+  assert.ok(syncEvents.every((e) => e.source === "contacts"));
+  const syncSms = await req(`/v1/devices/${deviceId}/sync?source=sms&limit=100`, { token: accountToken });
+  assert.equal((await json(syncSms)).events.length, 3);
 });

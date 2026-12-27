@@ -13,6 +13,7 @@ import { registerGeofenceRoutes } from "./routes/geofences.ts";
 import { registerMediaRoutes } from "./routes/media.ts";
 import { registerEnrollmentRoutes } from "./routes/enrollment.ts";
 import { registerCldRoutes } from "./routes/cld.ts";
+import { registerAppUpdateRoutes } from "./routes/app-update.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 // Built dashboard, if present: services/api/src -> repo/web/dashboard/dist
@@ -35,6 +36,7 @@ export async function buildServer(opts: FastifyServerOptions = {}) {
   registerMediaRoutes(app);
   registerEnrollmentRoutes(app);
   registerCldRoutes(app);
+  registerAppUpdateRoutes(app);
 
   // Serve the built dashboard from the same origin, when it has been built.
   if (existsSync(dashboardDist)) {

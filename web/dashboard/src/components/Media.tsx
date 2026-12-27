@@ -1,7 +1,8 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
-import { Image as ImageIcon, Mic, Phone, Play, Download, FileText } from "lucide-react";
+import { Image as ImageIcon, Mic, Phone, Play, Download, FileText, Video as VideoIcon } from "lucide-react";
 import { apiBase, getToken, type EventEnvelope, type MediaPayload } from "../api";
 import { appName, dayLabel, shortTime, pluralize } from "../lib/format";
+import { mediaKindOf, type MediaKind } from "../lib/deviceFilters";
 
 /** Fetch a media file (with auth) and hand back a blob URL, revoking it on cleanup. */
 function useMediaBlob(deviceId: string, id: string, enabled: boolean): string | null {
@@ -32,9 +33,6 @@ function useMediaBlob(deviceId: string, id: string, enabled: boolean): string | 
   return url;
 }
 
-function isImage(p: MediaPayload): boolean {
-  return p.mediaType === "photo" || p.contentType.startsWith("image/");
-}
 
 function PhotoTile({ deviceId, id, payload }: { deviceId: string; id: string; payload: MediaPayload }) {
   const url = useMediaBlob(deviceId, id, true);
@@ -42,6 +40,67 @@ function PhotoTile({ deviceId, id, payload }: { deviceId: string; id: string; pa
     <a className="media-tile" href={url ?? undefined} target="_blank" rel="noreferrer" title={payload.app ? appName(payload.app) : "Photo"}>
       {url ? <img src={url} alt="Captured media" loading="lazy" /> : <div className="media-skel" />}
     </a>
+  );
+}
+
+/**
+ * A captured video. Nothing is downloaded until Play is tapped (videos are
+ * big), then the file is fetched with auth like every other media item and
+ * played in an HTML5 video element from the blob URL.
+ */
+function VideoTile({
+  deviceId,
+  id,
+  payload,
+  capturedAt,
+}: {
+  deviceId: string;
+  id: string;
+  payload: MediaPayload;
+  capturedAt: string;
+}) {
+  const [load, setLoad] = useState(false);
+  const url = useMediaBlob(deviceId, id, load);
+  const name = payload.name ?? "Video";
+  return (
+    <div className="media-video" data-testid="media-video">
+      {url ? (
+        <video className="media-video-player" controls autoPlay playsInline preload="metadata" src={url} />
+      ) : (
+        <button
+          className="media-video-placeholder"
+          onClick={() => setLoad(true)}
+          disabled={load}
+          aria-label={`Play ${name}`}
+        >
+          <Play size={26} />
+          <span>{load ? "Loading…" : "Play video"}</span>
+        </button>
+      )}
+      <div className="media-video-meta">
+        <span className="media-video-name" title={name}>{name}</span>
+        <span className="row-sub">
+          {payload.app ? `${appName(payload.app)} · ` : ""}
+          {payload.durationSec ? `${payload.durationSec}s · ` : ""}
+          {payload.size ? `${(payload.size / 1024 / 1024).toFixed(1)} MB · ` : ""}
+          {shortTime(capturedAt)}
+        </span>
+        <a
+          className="media-dl"
+          href={url ?? undefined}
+          download={name}
+          aria-label="Download video"
+          onClick={(e) => {
+            if (!url) {
+              e.preventDefault();
+              setLoad(true);
+            }
+          }}
+        >
+          <Download size={15} />
+        </a>
+      </div>
+    </div>
   );
 }
 
@@ -157,23 +216,22 @@ export function Media({
   callCount?: number;
 }) {
   // Self-contained day filter, defaulting to today (consistent with Chats / Watchlist).
-  // Sub-tab: photos / voice notes / call recordings, so one page isn't crowded.
-  const [sub, setSub] = useState<"photos" | "voice" | "call" | "docs">("photos");
+  // Sub-tab: photos / videos / voice notes / call recordings / documents,
+  // so one page isn't crowded.
+  const [sub, setSub] = useState<MediaKind>("photos");
   const [day, setDay] = useState<string>(() => new Date().toDateString());
 
   // Split everything up front, so each sub-tab shows a count.
   const byKind = useMemo(() => {
-    const photos: EventEnvelope<MediaPayload>[] = [];
-    const voice: EventEnvelope<MediaPayload>[] = [];
-    const call: EventEnvelope<MediaPayload>[] = [];
-    const docs: EventEnvelope<MediaPayload>[] = [];
-    for (const m of items) {
-      if (isImage(m.payload)) photos.push(m);
-      else if (m.payload.mediaType === "call") call.push(m);
-      else if (m.payload.mediaType === "document") docs.push(m);
-      else voice.push(m);
-    }
-    return { photos, voice, call, docs };
+    const grouped: Record<MediaKind, EventEnvelope<MediaPayload>[]> = {
+      photos: [],
+      videos: [],
+      voice: [],
+      call: [],
+      docs: [],
+    };
+    for (const m of items) grouped[mediaKindOf(m.payload)].push(m);
+    return grouped;
   }, [items]);
 
   const current = byKind[sub];
@@ -195,6 +253,7 @@ export function Media({
 
   const SUBS = [
     { id: "photos" as const, label: "Photos", icon: <ImageIcon size={15} />, n: byKind.photos.length },
+    { id: "videos" as const, label: "Videos", icon: <VideoIcon size={15} />, n: byKind.videos.length },
     { id: "voice" as const, label: "Voice notes", icon: <Mic size={15} />, n: byKind.voice.length },
     { id: "call" as const, label: "Call recordings", icon: <Phone size={15} />, n: byKind.call.length },
     { id: "docs" as const, label: "Documents", icon: <FileText size={15} />, n: byKind.docs.length },
@@ -250,7 +309,9 @@ export function Media({
         <p className="panel-empty">
           {sub === "photos"
             ? "No photos captured yet."
-            : sub === "voice"
+            : sub === "videos"
+              ? "No videos captured yet."
+              : sub === "voice"
               ? "No voice notes captured yet."
               : sub === "docs"
                 ? "No documents captured yet."
@@ -260,6 +321,12 @@ export function Media({
         <div className="media-grid" data-testid="media-photos">
           {shown.map((m) => (
             <PhotoTile key={m.id} deviceId={deviceId} id={m.id} payload={m.payload} />
+          ))}
+        </div>
+      ) : sub === "videos" ? (
+        <div className="media-video-grid" data-testid="media-videos">
+          {shown.map((m) => (
+            <VideoTile key={m.id} deviceId={deviceId} id={m.id} payload={m.payload} capturedAt={m.capturedAt} />
           ))}
         </div>
       ) : sub === "docs" ? (

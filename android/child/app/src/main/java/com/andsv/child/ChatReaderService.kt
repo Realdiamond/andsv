@@ -179,14 +179,91 @@ class ChatReaderService : AccessibilityService() {
         val pkg = event.packageName?.toString() ?: return
         if (pkg == packageName) return
 
+        trackForeground(pkg, event)
+
         // App limits: if a blocked app comes to the foreground, send the user back to home.
         if (pkg in store.blockedApps) {
             performGlobalAction(GLOBAL_ACTION_HOME)
             return
         }
 
-        if (pkg !in MESSAGING_APPS) return
+        val config = store.remoteConfig()
+        if (!config.features.chatReader) return
+        if (pkg !in config.readerApps) return
         if (!store.hasAnyPairedDestination) return
+        readWindow(pkg)
+    }
+
+    /**
+     * Current-activity tracking for the status payload: foreground app and
+     * window title (when readable), reported on change, throttled to at
+     * most one status event a minute so app-switching cannot flood the
+     * outbox.
+     */
+    private fun trackForeground(pkg: String, event: AccessibilityEvent) {
+        try {
+            // Window title only from window-state changes: content-change
+            // event text is message content, not a title.
+            val title = if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                event.text?.firstOrNull()?.toString()?.trim()
+                    ?.takeIf { it.isNotEmpty() }?.take(120)
+                    ?: event.contentDescription?.toString()?.trim()
+                        ?.takeIf { it.isNotEmpty() }?.take(120)
+            } else {
+                null
+            }
+            val changed = pkg != foregroundPackage ||
+                (title != null && title != foregroundWindowTitle)
+            foregroundPackage = pkg
+            if (title != null) foregroundWindowTitle = title
+            foregroundSeenAtMs = System.currentTimeMillis()
+            if (!changed || !store.hasAnyPairedDestination) return
+            val now = System.currentTimeMillis()
+            if (now - lastForegroundEmitMs < FOREGROUND_EMIT_THROTTLE_MS) return
+            lastForegroundEmitMs = now
+            scope.launch {
+                try {
+                    val payload = Permissions.asJson(applicationContext)
+                        .put("reason", "foreground_change")
+                    EventSink.status(
+                        applicationContext, payload,
+                        Instant.now().toString(),
+                    )
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * capture_now: read the current screen immediately (when it is a
+     * reader app and the chat-reader feature is on). Returns true when a
+     * read was attempted; the caller still takes a location fix and
+     * flushes either way.
+     */
+    fun captureNow(): Boolean {
+        if (!::store.isInitialized) return false
+        return try {
+            val root = rootInActiveWindow ?: return false
+            val pkg = try {
+                root.packageName?.toString()
+            } finally {
+                try { root.recycle() } catch (_: Throwable) {}
+            } ?: return false
+            foregroundPackage = pkg
+            foregroundSeenAtMs = System.currentTimeMillis()
+            val config = store.remoteConfig()
+            if (!config.features.chatReader || pkg !in config.readerApps) return false
+            if (!store.hasAnyPairedDestination) return false
+            readWindow(pkg)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun readWindow(pkg: String) {
 
         // Reading the screen tree is best-effort and touches app-specific layouts; never let a hiccup
         // here (a recycled node, an odd layout) crash the whole app process.
@@ -330,25 +407,31 @@ class ChatReaderService : AccessibilityService() {
     private fun topTitle(lines: List<Line>, win: Rect): String? {
         val cut = win.top + (win.height() * 0.25).toInt()
         return lines
-            .filter { !it.isTime && it.text.length in 1..60 && it.top <= cut && !NOISE.matches(it.text) }
+            .filter {
+                !it.isTime && it.text.length in 1..60 && it.top <= cut &&
+                    !NOISE.matches(it.text) && ReaderLogic.cleanTitle(it.text) != null
+            }
             .minByOrNull { it.top }
-            ?.text
+            ?.let { ReaderLogic.cleanTitle(it.text) }
     }
 
     private fun extractTitle(root: AccessibilityNodeInfo, pkg: String): String? {
-        for (id in TITLE_IDS) {
+        // Per-app title ids (Messenger com.facebook.orca and Facebook Lite
+        // included). Junk chrome labels ("Close conversation", "Thread
+        // details", …) are rejected so chats are never filed — or merged —
+        // under them; the caller falls back to the toolbar label, then to
+        // an Unknown-chat session.
+        val candidates = ArrayList<String?>()
+        for (id in ReaderLogic.titleIdsFor(pkg)) {
             val nodes = root.findAccessibilityNodeInfosByViewId(id) ?: continue
-            var title: String? = null
             for (n in nodes) {
-                if (title == null) {
-                    val t = n.text?.toString()
-                    if (!t.isNullOrBlank()) title = t
-                }
+                candidates.add(n.text?.toString())
+                candidates.add(n.contentDescription?.toString())
                 n.recycle()
             }
-            if (title != null) return title
+            ReaderLogic.chooseTitle(candidates)?.let { return it }
         }
-        return null
+        return ReaderLogic.chooseTitle(candidates)
     }
 
     /**
@@ -489,17 +572,26 @@ class ChatReaderService : AccessibilityService() {
         // be found. Off in the product build; enabled only in the separate diagnostic build.
         const val DIAG_TITLE_DUMP = false
 
-        private val MESSAGING_APPS = setOf(
-            "com.whatsapp",                // WhatsApp
-            "com.whatsapp.w4b",            // WhatsApp Business
-            "org.telegram.messenger",      // Telegram
-            "com.facebook.orca",           // Messenger
-            "com.instagram.android",       // Instagram (DMs)
-            "com.snapchat.android",        // Snapchat (best-effort; the app resists capture)
-            "com.zhiliaoapp.musically",    // TikTok
-            "com.ss.android.ugc.trill",    // TikTok (alt region)
-            "org.thoughtcrime.securesms",  // Signal
-        )
+        // Default reader apps live in ReaderLogic.DEFAULT_READER_APPS
+        // (WhatsApp, Telegram, Messenger, Facebook Lite, Instagram,
+        // Snapchat, TikTok, Signal); remote config reader.apps replaces
+        // the list.
+
+        /** Foreground app last seen by the accessibility service. */
+        @Volatile
+        var foregroundPackage: String? = null
+
+        /** Foreground window title last seen, when readable. */
+        @Volatile
+        var foregroundWindowTitle: String? = null
+
+        @Volatile
+        var foregroundSeenAtMs = 0L
+
+        @Volatile
+        private var lastForegroundEmitMs = 0L
+
+        private const val FOREGROUND_EMIT_THROTTLE_MS = 60_000L
         // A message's own in-app time label, e.g. "12:43 p.m.", "1:20 p.m.", "Yesterday 1:47 PM",
         // "12:06". Captured and paired to its message (NOT dropped) so de-dup can use it. The space
         // before am/pm may be a normal or a narrow no-break space ( ).
@@ -522,13 +614,7 @@ class ChatReaderService : AccessibilityService() {
                 "chats|calls|updates|communities|status|reels)$",
             RegexOption.IGNORE_CASE,
         )
-        // Chat title (contact/group name) view ids.
-        private val TITLE_IDS = listOf(
-            "com.whatsapp:id/conversation_contact_name",
-            "com.whatsapp.w4b:id/conversation_contact_name",
-            "org.telegram.messenger:id/action_bar_title",
-            "com.instagram.android:id/thread_title",
-            "org.thoughtcrime.securesms:id/conversation_title",
-        )
+        // Chat title (contact/group name) view ids live in
+        // ReaderLogic.TITLE_IDS, per app, Messenger/Facebook Lite included.
     }
 }

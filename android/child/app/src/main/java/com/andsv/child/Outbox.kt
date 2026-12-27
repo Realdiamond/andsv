@@ -73,6 +73,19 @@ class Outbox private constructor(context: Context, dbName: String) :
             it.moveToFirst()
         }
 
+    /** All queued clientIds starting with [prefix] (capture dedup checks in one query). */
+    @Synchronized
+    fun clientIdsWithPrefix(prefix: String): Set<String> {
+        val out = HashSet<String>()
+        readableDatabase.rawQuery(
+            "SELECT client_id FROM outbox WHERE client_id LIKE ? ESCAPE '\\'",
+            arrayOf(prefix.replace("%", "\\%").replace("_", "\\_") + "%"),
+        ).use { c ->
+            while (c.moveToNext()) c.getString(0)?.let { out.add(it) }
+        }
+        return out
+    }
+
     @Synchronized
     fun delete(ids: List<Long>) {
         if (ids.isEmpty()) return

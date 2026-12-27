@@ -31,7 +31,10 @@ class AndsvApp : Application() {
         // this process for many reasons (a worker, a broadcast); whenever it does, we re-assert the
         // watchdog so a paired phone is never left with no mechanism to revive monitoring.
         try {
-            if (Store(this).hasAnyPairedDestination) WatchdogWorker.schedulePeriodic(this)
+            if (Store(this).hasAnyPairedDestination) {
+                WatchdogWorker.schedulePeriodic(this)
+                OtaWorker.schedulePeriodic(this)
+            }
         } catch (_: Throwable) {
             // never let app startup fail
         }

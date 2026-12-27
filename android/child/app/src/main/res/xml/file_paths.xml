@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Downloaded OTA update APKs only (filesDir/updates). -->
+    <files-path
+        name="updates"
+        path="updates/" />
+</paths>

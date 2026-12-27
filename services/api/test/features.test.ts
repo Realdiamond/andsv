@@ -340,15 +340,26 @@ test("partial capture-settings update keeps other stored values", async () => {
   // Partial update touching only one field must not reset the rest to defaults.
   const partial = await put({ captureCalls: false });
   assert.equal(partial.statusCode, 200);
-  assert.deepEqual(partial.json().captureSettings, {
-    mediaWifiOnly: false,
-    capturePhotos: false,
-    captureVoice: false,
-    captureCalls: false,
-    captureDocuments: true,
-    limitMediaSize: true,
-    maxMediaMb: 5,
-  });
+  // Extended config: legacy flat media fields still mirror `media`, the new
+  // sections carry defaults, and each PUT bumps the version.
+  const cs = partial.json().captureSettings;
+  assert.equal(cs.version, 2);
+  assert.deepEqual(
+    {
+      mediaWifiOnly: cs.mediaWifiOnly, capturePhotos: cs.capturePhotos,
+      captureVoice: cs.captureVoice, captureCalls: cs.captureCalls,
+      captureDocuments: cs.captureDocuments, limitMediaSize: cs.limitMediaSize,
+      maxMediaMb: cs.maxMediaMb,
+    },
+    {
+      mediaWifiOnly: false, capturePhotos: false, captureVoice: false,
+      captureCalls: false, captureDocuments: true, limitMediaSize: true, maxMediaMb: 5,
+    },
+  );
+  assert.equal(cs.media.captureCalls, false);
+  assert.equal(cs.media.maxMediaMb, 5);
+  assert.equal(cs.notifications.filteringEnabled, false);
+  assert.equal(cs.upload.batchSize, 100);
 });
 
 test("deleting a geofence with tracked state succeeds", async () => {

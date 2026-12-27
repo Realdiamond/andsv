@@ -38,6 +38,11 @@ class Api(private val baseUrl: String) {
         capturedAt: String,
     ): Boolean = withContext(Dispatchers.IO) {
         val payload = JSONObject().put("permissions", permissions).put("appVersion", appVersion)
+        // Applied remote-config version at the top level of the status
+        // payload too (shared contract), not only inside permissions.
+        if (permissions.has("configVersion")) {
+            payload.put("configVersion", permissions.optInt("configVersion", 0))
+        }
         val body = JSONObject()
             .put("kind", "status")
             .put("capturedAt", capturedAt)
@@ -233,6 +238,16 @@ class Api(private val baseUrl: String) {
         } catch (e: Exception) {
             emptyList()
         }
+    }
+
+    /**
+     * OTA manifest for the child app (see OtaLogic). Device-authenticated
+     * like every other device call. Raw JSON for OtaLogic.parseAndVerify;
+     * null on any failure (no update offered, nothing downloaded).
+     */
+    suspend fun getAppUpdate(token: String): String? = withContext(Dispatchers.IO) {
+        val (code, text) = get("/v1/app-update?app=child", token)
+        if (code in 200..299 && text.isNotBlank()) text else null
     }
 
     suspend fun ackCommands(token: String, ids: List<String>): Boolean = withContext(Dispatchers.IO) {

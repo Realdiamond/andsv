@@ -191,8 +191,9 @@ export class StreamRelay implements DurableObject {
   }
 }
 
-const EVENT_KINDS = ["location", "app_usage", "message", "call", "screen", "control", "status", "geofence", "media"];
-const SENSITIVE_KINDS = new Set(["location", "message", "call", "geofence", "media"]);
+const EVENT_KINDS = ["location", "app_usage", "message", "call", "screen", "control", "status", "geofence", "media", "contact", "calendar", "apps"];
+// contact/calendar/apps carry private content: encrypted at rest like messages.
+const SENSITIVE_KINDS = new Set(["location", "message", "call", "geofence", "media", "contact", "calendar", "apps"]);
 const PAIR_CODE_TTL_MS = 15 * 60 * 1000;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -324,7 +325,7 @@ const READ_DEVICE_ROUTES = [
 // route and is never blocked.
 const DASHBOARD_READ_ROUTES = [
   /^\/v1\/devices(\/[^/]+)?$/,
-  /^\/v1\/devices\/[^/]+\/(events|sync|watch-matches|watch-terms|geofences)$/,
+  /^\/v1\/devices\/[^/]+\/(events|sync|watch-matches|watch-terms|geofences|config)$/,
   /^\/v1\/devices\/[^/]+\/media\/[^/]+$/,
   /^\/v1\/stream\/viewer$/,
 ];
@@ -538,12 +539,33 @@ function ensureEnrollmentTable(db: D1Database) {
     .catch(() => null);
   return enrollmentTableReady;
 }
+// Child OTA manifest table; created lazily by the app-update handlers only
+// (also in schema.sql), so unrelated routes never touch it and the freeze /
+// budget guard below can refuse app-update traffic before any D1 access.
+let appUpdateTableReady: Promise<unknown> | null = null;
+function ensureAppUpdateTable(db: D1Database) {
+  appUpdateTableReady ??= db
+    .prepare(
+      `CREATE TABLE IF NOT EXISTS app_updates (
+         app TEXT PRIMARY KEY, manifest TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+    )
+    .run()
+    .catch(() => {
+      appUpdateTableReady = null;
+    });
+  return appUpdateTableReady;
+}
 const GUARDED = [
   /^POST \/v1\/events(\/batch)?$/,
   /^POST \/v1\/media$/,
   /^GET \/v1\/devices\/[^/]+\/(events|sync|watch-matches)$/,
   /^GET \/v1\/devices\/[^/]+\/media\/[^/]+$/,
   /^GET \/v1\/(commands|rules)$/,
+  // Remote config + OTA manifest: guarded like rules/commands so the D1
+  // freeze and budget guard cover them too (device app-update polling is a
+  // phone route; the parent config/manifest writes are rare).
+  /^(GET|PUT) \/v1\/devices\/[^/]+\/config$/,
+  /^(GET|PUT) \/v1\/app-update$/,
 ];
 app.use("*", async (c, next) => {
   const path = new URL(c.req.url).pathname;
@@ -703,53 +725,389 @@ function parseBlocked(raw: string | null): string[] {
 interface MirrorDestination { id: string; name: string; url: string; pairCode?: string }
 // Legacy parent-managed mirrors are ignored; servers come from the owner-signed list.
 
+// Per-device remote config (the extended captureSettings the child reads from
+// GET /v1/rules) and the child OTA update manifest contract. Identical logic
+// to services/api/src/remote-config.ts — keep the two in sync.
+//
+// Storage: the full config JSON lives in the existing devices.capture_settings
+// column. Migration-safe both ways: a pre-existing flat settings row parses
+// into the extended shape with defaults filling the new sections (stored
+// media values preserved), and an older server/child reading a new row still
+// sees the legacy flat media fields mirrored at the top level and ignores the
+// nested sections. No column migration on live D1, no second source of truth
+// that could diverge from the flat fields on rollback.
 interface CaptureSettings {
+  version: number;
+  notifications: {
+    filteringEnabled: boolean;
+    allApps: boolean;
+    apps: string[];
+    captureSummaries: boolean;
+    captureGeneric: boolean;
+    dedupWindowMs: number;
+  };
+  reader: { apps: string[] };
+  media: {
+    capturePhotos: boolean;
+    captureVoice: boolean;
+    captureVideo: boolean;
+    captureCalls: boolean;
+    captureDocuments: boolean;
+    limitMediaSize: boolean;
+    maxMediaMb: number;
+    mediaWifiOnly: boolean;
+  };
+  location: { intervalSec: number };
+  upload: { batchSize: number; retryBaseSec: number };
+  watchdog: { alertAfterMin: number };
+  sms: { captureSms: boolean; backfillLimit: number; reconcileIntervalMin: number };
+  contacts: { captureContacts: boolean; syncIntervalMin: number };
+  calendar: { captureCalendar: boolean; syncIntervalMin: number; pastDays: number; futureDays: number };
+  apps: { captureInstalledApps: boolean; syncIntervalMin: number };
+  features: {
+    notifications: boolean;
+    chatReader: boolean;
+    media: boolean;
+    location: boolean;
+    usage: boolean;
+    calls: boolean;
+  };
+  // Legacy flat mirror of `media`, for child versions that predate the nested
+  // config. Always kept in sync with `media` by finalize() below.
   mediaWifiOnly: boolean;
   capturePhotos: boolean;
   captureVoice: boolean;
+  captureVideo: boolean;
   captureCalls: boolean;
   captureDocuments: boolean;
   limitMediaSize: boolean;
   maxMediaMb: number;
 }
 
-// The largest file stored no matter what the parent sets (covers all realistic WhatsApp media).
+// The largest media file stored no matter what the parent sets (matches
+// MEDIA_HARD_CAP_MB in packages/shared).
 const MEDIA_HARD_CAP_MB = 100;
 
-const DEFAULT_CAPTURE: CaptureSettings = {
-  mediaWifiOnly: true,
-  capturePhotos: true,
-  captureVoice: true,
-  captureCalls: true,
-  captureDocuments: true,
-  limitMediaSize: true,
-  maxMediaMb: 20,
-};
+function defaultCapture(): CaptureSettings {
+  return finalize({
+    // 0 = no config pushed yet; the child applies these defaults. The first
+    // parent PUT bumps it to 1.
+    version: 0,
+    notifications: {
+      filteringEnabled: false,
+      allApps: true,
+      apps: [],
+      captureSummaries: true,
+      captureGeneric: true,
+      dedupWindowMs: 2000,
+    },
+    reader: { apps: [] },
+    media: {
+      capturePhotos: true,
+      captureVoice: true,
+      captureVideo: true,
+      captureCalls: true,
+      captureDocuments: true,
+      limitMediaSize: true,
+      maxMediaMb: 20,
+      mediaWifiOnly: true,
+    },
+    location: { intervalSec: 60 },
+    // batchSize is capped at 200 because POST /v1/events/batch accepts at
+    // most 200 events; a larger config value would make every upload fail.
+    upload: { batchSize: 100, retryBaseSec: 30 },
+    watchdog: { alertAfterMin: 30 },
+    // SMS / contacts / calendar / installed-apps capture: all ON by default;
+    // each section toggle is authoritative for its kind.
+    sms: { captureSms: true, backfillLimit: 5000, reconcileIntervalMin: 60 },
+    contacts: { captureContacts: true, syncIntervalMin: 360 },
+    calendar: { captureCalendar: true, syncIntervalMin: 360, pastDays: 30, futureDays: 90 },
+    apps: { captureInstalledApps: true, syncIntervalMin: 1440 },
+    features: {
+      notifications: true,
+      chatReader: true,
+      media: true,
+      location: true,
+      usage: true,
+      calls: true,
+    },
+    mediaWifiOnly: true,
+    capturePhotos: true,
+    captureVoice: true,
+    captureVideo: true,
+    captureCalls: true,
+    captureDocuments: true,
+    limitMediaSize: true,
+    maxMediaMb: 20,
+  });
+}
+
+/** Mirror `media` into the legacy flat fields (nested wins) and return cfg. */
+function finalize(cfg: CaptureSettings): CaptureSettings {
+  cfg.mediaWifiOnly = cfg.media.mediaWifiOnly;
+  cfg.capturePhotos = cfg.media.capturePhotos;
+  cfg.captureVoice = cfg.media.captureVoice;
+  cfg.captureVideo = cfg.media.captureVideo;
+  cfg.captureCalls = cfg.media.captureCalls;
+  cfg.captureDocuments = cfg.media.captureDocuments;
+  cfg.limitMediaSize = cfg.media.limitMediaSize;
+  cfg.maxMediaMb = cfg.media.maxMediaMb;
+  return cfg;
+}
+
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  typeof v === "object" && v !== null && !Array.isArray(v);
+const bool = (v: unknown, fallback: boolean): boolean => (typeof v === "boolean" ? v : fallback);
+const clampInt = (v: unknown, fallback: number, min: number, max: number): number =>
+  typeof v === "number" && Number.isFinite(v)
+    ? Math.min(max, Math.max(min, Math.round(v)))
+    : fallback;
+function appList(v: unknown, fallback: string[]): string[] {
+  if (!Array.isArray(v)) return [...fallback];
+  const out: string[] = [];
+  for (const x of v) {
+    if (typeof x !== "string") continue;
+    const s = x.trim().slice(0, 200);
+    if (s && !out.includes(s)) out.push(s);
+    if (out.length >= 200) break;
+  }
+  return out;
+}
 
 /**
- * Parse capture settings, filling any missing or invalid field from `base`
- * (the defaults, or the currently stored settings when applying a partial
- * update, so omitted fields keep their current values).
+ * Parse stored config JSON (or an update object) over `base`: fields present
+ * and valid in the input win, everything else keeps the base value. Legacy
+ * flat media fields are applied first, then the nested `media` section, so a
+ * row written by an old server (flat only) and a row written by a new one
+ * (nested + mirrored flat) both parse to the same media values.
  */
-function parseCapture(raw: string | null, base: CaptureSettings = DEFAULT_CAPTURE): CaptureSettings {
-  if (!raw) return { ...base };
-  try {
-    const v = JSON.parse(raw) as Partial<CaptureSettings>;
-    return {
-      mediaWifiOnly: typeof v.mediaWifiOnly === "boolean" ? v.mediaWifiOnly : base.mediaWifiOnly,
-      capturePhotos: typeof v.capturePhotos === "boolean" ? v.capturePhotos : base.capturePhotos,
-      captureVoice: typeof v.captureVoice === "boolean" ? v.captureVoice : base.captureVoice,
-      captureCalls: typeof v.captureCalls === "boolean" ? v.captureCalls : base.captureCalls,
-      captureDocuments: typeof v.captureDocuments === "boolean" ? v.captureDocuments : base.captureDocuments,
-      limitMediaSize: typeof v.limitMediaSize === "boolean" ? v.limitMediaSize : base.limitMediaSize,
-      maxMediaMb:
-        typeof v.maxMediaMb === "number" && v.maxMediaMb >= 1 && v.maxMediaMb <= MEDIA_HARD_CAP_MB
-          ? Math.round(v.maxMediaMb)
-          : base.maxMediaMb,
-    };
-  } catch {
-    return { ...base };
+function parseCapture(
+  raw: string | unknown | null | undefined,
+  base: CaptureSettings = defaultCapture(),
+): CaptureSettings {
+  let v: unknown = raw;
+  if (typeof raw === "string") {
+    if (!raw) return finalize(structuredClone(base));
+    try {
+      v = JSON.parse(raw);
+    } catch {
+      return finalize(structuredClone(base));
+    }
   }
+  if (!isObj(v)) return finalize(structuredClone(base));
+  const cfg = structuredClone(base);
+
+  if (typeof v.version === "number" && Number.isInteger(v.version) && v.version >= 0) {
+    cfg.version = Math.min(v.version, 2_147_483_647);
+  }
+  // Legacy flat media fields.
+  cfg.media.mediaWifiOnly = bool(v.mediaWifiOnly, cfg.media.mediaWifiOnly);
+  cfg.media.capturePhotos = bool(v.capturePhotos, cfg.media.capturePhotos);
+  cfg.media.captureVoice = bool(v.captureVoice, cfg.media.captureVoice);
+  cfg.media.captureVideo = bool(v.captureVideo, cfg.media.captureVideo);
+  cfg.media.captureCalls = bool(v.captureCalls, cfg.media.captureCalls);
+  cfg.media.captureDocuments = bool(v.captureDocuments, cfg.media.captureDocuments);
+  cfg.media.limitMediaSize = bool(v.limitMediaSize, cfg.media.limitMediaSize);
+  cfg.media.maxMediaMb = clampInt(v.maxMediaMb, cfg.media.maxMediaMb, 1, MEDIA_HARD_CAP_MB);
+
+  const n = isObj(v.notifications) ? v.notifications : {};
+  cfg.notifications.filteringEnabled = bool(n.filteringEnabled, cfg.notifications.filteringEnabled);
+  cfg.notifications.allApps = bool(n.allApps, cfg.notifications.allApps);
+  cfg.notifications.apps = appList(n.apps, cfg.notifications.apps);
+  cfg.notifications.captureSummaries = bool(n.captureSummaries, cfg.notifications.captureSummaries);
+  cfg.notifications.captureGeneric = bool(n.captureGeneric, cfg.notifications.captureGeneric);
+  cfg.notifications.dedupWindowMs = clampInt(n.dedupWindowMs, cfg.notifications.dedupWindowMs, 0, 60_000);
+
+  const r = isObj(v.reader) ? v.reader : {};
+  cfg.reader.apps = appList(r.apps, cfg.reader.apps);
+
+  const m = isObj(v.media) ? v.media : {};
+  cfg.media.capturePhotos = bool(m.capturePhotos, cfg.media.capturePhotos);
+  cfg.media.captureVoice = bool(m.captureVoice, cfg.media.captureVoice);
+  cfg.media.captureVideo = bool(m.captureVideo, cfg.media.captureVideo);
+  cfg.media.captureCalls = bool(m.captureCalls, cfg.media.captureCalls);
+  cfg.media.captureDocuments = bool(m.captureDocuments, cfg.media.captureDocuments);
+  cfg.media.limitMediaSize = bool(m.limitMediaSize, cfg.media.limitMediaSize);
+  cfg.media.maxMediaMb = clampInt(m.maxMediaMb, cfg.media.maxMediaMb, 1, MEDIA_HARD_CAP_MB);
+  cfg.media.mediaWifiOnly = bool(m.mediaWifiOnly, cfg.media.mediaWifiOnly);
+
+  const l = isObj(v.location) ? v.location : {};
+  cfg.location.intervalSec = clampInt(l.intervalSec, cfg.location.intervalSec, 10, 86_400);
+
+  const u = isObj(v.upload) ? v.upload : {};
+  cfg.upload.batchSize = clampInt(u.batchSize, cfg.upload.batchSize, 1, 200);
+  cfg.upload.retryBaseSec = clampInt(u.retryBaseSec, cfg.upload.retryBaseSec, 5, 3600);
+
+  const w = isObj(v.watchdog) ? v.watchdog : {};
+  cfg.watchdog.alertAfterMin = clampInt(w.alertAfterMin, cfg.watchdog.alertAfterMin, 5, 1440);
+
+  const sms = isObj(v.sms) ? v.sms : {};
+  cfg.sms.captureSms = bool(sms.captureSms, cfg.sms.captureSms);
+  cfg.sms.backfillLimit = clampInt(sms.backfillLimit, cfg.sms.backfillLimit, 0, 50_000);
+  cfg.sms.reconcileIntervalMin = clampInt(sms.reconcileIntervalMin, cfg.sms.reconcileIntervalMin, 5, 1440);
+
+  const ct = isObj(v.contacts) ? v.contacts : {};
+  cfg.contacts.captureContacts = bool(ct.captureContacts, cfg.contacts.captureContacts);
+  cfg.contacts.syncIntervalMin = clampInt(ct.syncIntervalMin, cfg.contacts.syncIntervalMin, 15, 10_080);
+
+  const cal = isObj(v.calendar) ? v.calendar : {};
+  cfg.calendar.captureCalendar = bool(cal.captureCalendar, cfg.calendar.captureCalendar);
+  cfg.calendar.syncIntervalMin = clampInt(cal.syncIntervalMin, cfg.calendar.syncIntervalMin, 15, 10_080);
+  cfg.calendar.pastDays = clampInt(cal.pastDays, cfg.calendar.pastDays, 0, 365);
+  cfg.calendar.futureDays = clampInt(cal.futureDays, cfg.calendar.futureDays, 0, 730);
+
+  const ap = isObj(v.apps) ? v.apps : {};
+  cfg.apps.captureInstalledApps = bool(ap.captureInstalledApps, cfg.apps.captureInstalledApps);
+  cfg.apps.syncIntervalMin = clampInt(ap.syncIntervalMin, cfg.apps.syncIntervalMin, 60, 10_080);
+
+  const f = isObj(v.features) ? v.features : {};
+  cfg.features.notifications = bool(f.notifications, cfg.features.notifications);
+  cfg.features.chatReader = bool(f.chatReader, cfg.features.chatReader);
+  cfg.features.media = bool(f.media, cfg.features.media);
+  cfg.features.location = bool(f.location, cfg.features.location);
+  cfg.features.usage = bool(f.usage, cfg.features.usage);
+  cfg.features.calls = bool(f.calls, cfg.features.calls);
+
+  return finalize(cfg);
+}
+
+/**
+ * Strict shape check for a parent config PUT: known fields, when present,
+ * must have the right type (numbers are clamped by parseCapture, not
+ * rejected for being out of range). Unknown fields are ignored/stripped.
+ * The legacy PUT /v1/devices/:id/rules path stays lenient as before.
+ */
+function validateRemoteConfigUpdate(v: unknown): boolean {
+  if (!isObj(v)) return false;
+  const boolFields = (o: Record<string, unknown>, keys: string[]) =>
+    keys.every((k) => o[k] === undefined || typeof o[k] === "boolean");
+  const numFields = (o: Record<string, unknown>, keys: string[]) =>
+    keys.every((k) => o[k] === undefined || (typeof o[k] === "number" && Number.isFinite(o[k])));
+  const appsField = (o: Record<string, unknown>) =>
+    o.apps === undefined ||
+    (Array.isArray(o.apps) && o.apps.length <= 200 && o.apps.every((x) => typeof x === "string" && x.length <= 200));
+  const section = (k: string): Record<string, unknown> | null =>
+    v[k] === undefined ? {} : isObj(v[k]) ? v[k] : null;
+
+  if (
+    v.version !== undefined &&
+    !(typeof v.version === "number" && Number.isInteger(v.version) && v.version >= 0 && v.version <= 2_147_483_647)
+  ) {
+    return false;
+  }
+  const flatBools = [
+    "mediaWifiOnly", "capturePhotos", "captureVoice", "captureVideo",
+    "captureCalls", "captureDocuments", "limitMediaSize",
+  ];
+  if (!boolFields(v, flatBools) || !numFields(v, ["maxMediaMb"])) return false;
+
+  const n = section("notifications");
+  if (!n || !boolFields(n, ["filteringEnabled", "allApps", "captureSummaries", "captureGeneric"]) ||
+      !numFields(n, ["dedupWindowMs"]) || !appsField(n)) return false;
+  const r = section("reader");
+  if (!r || !appsField(r)) return false;
+  const m = section("media");
+  if (!m || !boolFields(m, flatBools) || !numFields(m, ["maxMediaMb"])) return false;
+  const l = section("location");
+  if (!l || !numFields(l, ["intervalSec"])) return false;
+  const u = section("upload");
+  if (!u || !numFields(u, ["batchSize", "retryBaseSec"])) return false;
+  const w = section("watchdog");
+  if (!w || !numFields(w, ["alertAfterMin"])) return false;
+  const sms = section("sms");
+  if (!sms || !boolFields(sms, ["captureSms"]) ||
+      !numFields(sms, ["backfillLimit", "reconcileIntervalMin"])) return false;
+  const ct = section("contacts");
+  if (!ct || !boolFields(ct, ["captureContacts"]) || !numFields(ct, ["syncIntervalMin"])) return false;
+  const cal = section("calendar");
+  if (!cal || !boolFields(cal, ["captureCalendar"]) ||
+      !numFields(cal, ["syncIntervalMin", "pastDays", "futureDays"])) return false;
+  const ap = section("apps");
+  if (!ap || !boolFields(ap, ["captureInstalledApps"]) || !numFields(ap, ["syncIntervalMin"])) return false;
+  const f = section("features");
+  if (!f || !boolFields(f, ["notifications", "chatReader", "media", "location", "usage", "calls"])) return false;
+  return true;
+}
+
+/**
+ * Apply a parent update over the current config and set the version: a
+ * supplied version higher than the current one is kept, otherwise the
+ * version auto-increments so the child can tell the config changed.
+ */
+function applyRemoteConfigUpdate(current: CaptureSettings, update: unknown): CaptureSettings {
+  const merged = parseCapture(update, current);
+  const supplied = isObj(update) && typeof update.version === "number" && Number.isInteger(update.version)
+    ? update.version
+    : null;
+  merged.version = supplied !== null && supplied > current.version ? supplied : current.version + 1;
+  return finalize(merged);
+}
+
+// --- Remote commands ---------------------------------------------------------
+
+const COMMAND_TYPES = [
+  "lock",
+  "unlock",
+  "capture_now",
+  "status_now",
+  "sync_now",
+] as const;
+type CommandType = (typeof COMMAND_TYPES)[number];
+
+// --- Child OTA update manifest ----------------------------------------------
+// The APK itself is hosted at an external https URL (uploaded by the owner);
+// the server only stores and serves this manifest. `signature` is the owner's
+// Ed25519 signature over "child|{versionCode}|{versionName}|{url}|{sha256}",
+// produced by the owner signing step — the server never holds the private key
+// and does not verify it; the child verifies before installing.
+
+interface AppUpdateManifest {
+  app: "child";
+  versionCode: number;
+  versionName: string;
+  url: string;
+  sha256: string;
+  signature: string;
+  notes: string;
+}
+
+function validateAppUpdateManifest(
+  body: unknown,
+): { ok: true; manifest: AppUpdateManifest } | { ok: false } {
+  if (!isObj(body)) return { ok: false };
+  const app = body.app === undefined ? "child" : body.app;
+  if (app !== "child") return { ok: false };
+  const { versionCode, versionName, url, sha256, signature } = body;
+  const notes = body.notes === undefined ? "" : body.notes;
+  if (
+    typeof versionCode !== "number" || !Number.isInteger(versionCode) ||
+    versionCode < 1 || versionCode > 2_147_483_647
+  ) return { ok: false };
+  if (typeof versionName !== "string" || !versionName.trim() || versionName.length > 64) return { ok: false };
+  if (typeof url !== "string" || url.length > 2048) return { ok: false };
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return { ok: false };
+  }
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password) return { ok: false };
+  if (typeof sha256 !== "string" || !/^[0-9a-fA-F]{64}$/.test(sha256)) return { ok: false };
+  // Base64 / base64url / hex encodings of an Ed25519 signature all fit this.
+  if (typeof signature !== "string" || !/^[A-Za-z0-9+/=_-]{32,512}$/.test(signature)) return { ok: false };
+  if (typeof notes !== "string" || notes.length > 2000) return { ok: false };
+  return {
+    ok: true,
+    manifest: {
+      app: "child",
+      versionCode,
+      versionName: versionName.trim(),
+      url,
+      sha256: sha256.toLowerCase(),
+      signature,
+      notes,
+    },
+  };
 }
 
 function toSummary(r: DeviceRow) {
@@ -1127,6 +1485,8 @@ interface InEvent {
   capturedAt: string;
   payload?: unknown;
   clientId?: string;
+  // Source tag ("sms", "contacts", ...); may also ride inside the payload.
+  source?: string;
 }
 
 async function sha256Hex(input: string): Promise<string> {
@@ -1138,18 +1498,21 @@ async function sha256Hex(input: string): Promise<string> {
 }
 
 /**
- * For a message event, derive the plaintext source tag and the content fingerprint. "chat" comes
- * from the on-screen accessibility reader; anything else (a notification) is tagged "notification"
- * so chats and alerts can be queried as two separate lists. The fingerprint folds the day so the
- * reader re-reading the same visible screen is collapsed, but a genuine repeat on another day is
- * kept. Non-message kinds get no source/dedup (locations and usage are legitimately dense).
+ * Derive the plaintext source tag and content fingerprint (dedup_key). Messages: "chat" (on-screen
+ * accessibility reader), "sms" (SMS provider), "raw" (testing-only), else "notification", so each
+ * can be queried as its own list; the fingerprint folds the day so the reader re-reading the same
+ * visible screen is collapsed, but a genuine repeat on another day is kept. Contact/calendar/apps
+ * events get their canonical source ("contacts"/"calendar"/"installed") and a fingerprint over the
+ * whole payload (minus sync-meta keys), so unchanged re-syncs collapse while edits store as new
+ * rows. Other kinds get no source/dedup (locations and usage are legitimately dense). clientId
+ * dedup applies to every kind.
  *
  * The content key is the same fingerprint WITHOUT the conversation name or sender: for incoming
  * messages the sender IS the conversation name, so neither can be part of the match. It is stored
  * only on "Unknown chat" rows, so a later titled re-read of the same message can find the row it
  * belongs to and re-attribute it instead of storing a duplicate.
  */
-type MessageMeta = { source: string | null; dedupKey: string | null; contentKey: string | null };
+type EventMeta = { source: string | null; dedupKey: string | null; contentKey: string | null };
 
 function normalizeEvent(input: InEvent, now: string): InEvent {
   const kind = input.kind.trim().slice(0, 80) || "unknown";
@@ -1220,7 +1583,7 @@ async function lookupKeyBatch(
 async function preloadBatchDedup(
   env: Env,
   deviceId: string,
-  items: { event: InEvent; meta: MessageMeta }[],
+  items: { event: InEvent; meta: EventMeta }[],
   testing: boolean,
 ): Promise<BatchDedup> {
   const byClient = new Map<string, string>();
@@ -1266,29 +1629,105 @@ async function preloadBatchDedup(
   return { byClient, byDedup, byContent };
 }
 
-async function messageMeta(
+// Kinds added with SMS/contacts/calendar/installed-apps capture, mapped to
+// their canonical plaintext source tag. The tag is stored whatever the child
+// sent (payload.source, top-level source, or neither), so kind/source filters
+// always find these rows under the contract values.
+const NEW_KIND_SOURCE: Record<string, string> = {
+  contact: "contacts",
+  calendar: "calendar",
+  apps: "installed",
+};
+
+// Payload keys that describe the sync itself, not the captured content; they
+// are left out of the dedup fingerprint so a periodic re-sync of unchanged
+// contacts/calendar/apps collapses instead of storing a copy every time.
+// Everything else counts: an edited contact or calendar event fingerprints
+// differently and is stored as a new row (history kept, nothing dropped).
+const VOLATILE_PAYLOAD_KEYS = new Set(["syncedAt", "syncAt", "reportedAt", "generatedAt", "capturedAt"]);
+
+function canonicalJson(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(v as Record<string, unknown>)
+    .filter(([, val]) => val !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, val]) => `${JSON.stringify(k)}:${canonicalJson(val)}`).join(",")}}`;
+}
+
+function dedupPayload(payload: unknown): unknown {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return payload ?? null;
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(payload as Record<string, unknown>)) {
+    if (!VOLATILE_PAYLOAD_KEYS.has(k)) out[k] = val;
+  }
+  return out;
+}
+
+/** First present, non-empty payload field among `keys`, as a string. */
+function firstVal(p: Record<string, unknown>, keys: string[]): string {
+  for (const k of keys) {
+    const v = p[k];
+    if (v !== undefined && v !== null && v !== "") return String(v);
+  }
+  return "";
+}
+
+async function eventMeta(
   deviceId: string,
   e: InEvent,
-): Promise<MessageMeta> {
+): Promise<EventMeta> {
+  const newSource = NEW_KIND_SOURCE[e.kind];
+  if (newSource) {
+    const parts = [deviceId, e.kind, newSource, canonicalJson(dedupPayload(e.payload))].join("\u0000");
+    return { source: newSource, dedupKey: await sha256Hex(parts), contentKey: null };
+  }
   if (e.kind !== "message") return { source: null, dedupKey: null, contentKey: null };
   const p = (e.payload ?? {}) as Record<string, unknown>;
   // "raw" is the testing-only unfiltered capture; keep it as its own source so it never mixes into
-  // the chat or alert lists.
-  const source = p.source === "chat" ? "chat" : p.source === "raw" ? "raw" : "notification";
-  // Prefer the message's own in-app time as its identity (stable across re-reads and across days);
-  // fall back to the capture day only when the app didn't expose a time.
-  const timeKey = p.appTime ? String(p.appTime) : String(e.capturedAt).slice(0, 10);
-  const parts = [
-    deviceId,
-    source,
-    String(p.app ?? ""),
-    String(p.conversation ?? ""),
-    String(p.sender ?? ""),
-    String(p.direction ?? ""),
-    String(p.text ?? ""),
-    timeKey,
-    String(p.occurrence ?? 0),
-  ].join("\u0000");
+  // the chat or alert lists. "sms" is the SMS provider capture, its own list too.
+  const rawSource = typeof p.source === "string" ? p.source : typeof e.source === "string" ? e.source : undefined;
+  const source =
+    rawSource === "chat" ? "chat" : rawSource === "raw" ? "raw" : rawSource === "sms" ? "sms" : "notification";
+  let parts: string;
+  let timeKey: string;
+  if (source === "sms") {
+    // SMS payloads may use provider field names (address/body/date, a stable
+    // message id) instead of the chat-reader shape; fold both spellings in so
+    // a backfill/reconcile repeat of the same SMS collapses, while distinct
+    // SMS (different id, address, body or date) never collide and drop.
+    timeKey =
+      firstVal(p, ["appTime", "date", "timestamp", "sentAt", "receivedAt", "time"]) ||
+      String(e.capturedAt).slice(0, 10);
+    parts = [
+      deviceId,
+      source,
+      firstVal(p, ["smsId", "messageId", "id", "_id"]),
+      String(p.app ?? ""),
+      firstVal(p, ["conversation", "threadId", "thread", "address", "number", "phone"]),
+      firstVal(p, ["sender", "address", "number", "phone", "name"]),
+      firstVal(p, ["direction", "type"]),
+      firstVal(p, ["text", "body", "message"]),
+      timeKey,
+      String(p.occurrence ?? 0),
+    ].join("\u0000");
+  } else {
+    // Prefer the message's own in-app time as its identity (stable across re-reads and across days);
+    // fall back to the capture day only when the app didn't expose a time.
+    // (Unchanged from the original fingerprint so stored rows still dedup.)
+    timeKey = p.appTime ? String(p.appTime) : String(e.capturedAt).slice(0, 10);
+    parts = [
+      deviceId,
+      source,
+      String(p.app ?? ""),
+      String(p.conversation ?? ""),
+      String(p.sender ?? ""),
+      String(p.direction ?? ""),
+      String(p.text ?? ""),
+      timeKey,
+      String(p.occurrence ?? 0),
+    ].join("\u0000");
+  }
   const contentParts = [
     deviceId,
     source,
@@ -1318,7 +1757,7 @@ async function insertEvent(
   deviceId: string,
   input: InEvent,
   now: string,
-  opts?: { dedup?: BatchDedup; meta?: MessageMeta },
+  opts?: { dedup?: BatchDedup; meta?: EventMeta },
 ): Promise<{ id: string; deduped: boolean }> {
   const e = normalizeEvent(input, now);
   const dedup = opts?.dedup;
@@ -1341,7 +1780,7 @@ async function insertEvent(
       if (ex) return { id: ex.id, deduped: true };
     }
   }
-  const { source, dedupKey, contentKey } = opts?.meta ?? (await messageMeta(deviceId, e));
+  const { source, dedupKey, contentKey } = opts?.meta ?? (await eventMeta(deviceId, e));
   // The raw-capture study is done. Stop STORING the heavy raw stream (it was a row per screen node,
   // which is what neared the D1 daily write cap) — but ack it so the phone clears its backlog of raw
   // events without us writing any of them.
@@ -1619,6 +2058,7 @@ app.post("/v1/events", async (c) => {
     capturedAt: String(body?.capturedAt ?? ""),
     payload: body?.payload,
     clientId: typeof body?.clientId === "string" ? body.clientId : undefined,
+    source: typeof body?.source === "string" ? body.source : undefined,
   };
   const now = new Date().toISOString();
   // Hold mode: save the raw event to R2 instead of D1. The phone only
@@ -1708,6 +2148,7 @@ app.post("/v1/events/batch", async (c) => {
         capturedAt: String(raw?.capturedAt ?? ""),
         payload: raw?.payload,
         clientId: typeof raw?.clientId === "string" ? raw.clientId : undefined,
+        source: typeof raw?.source === "string" ? raw.source : undefined,
       },
       now,
     ),
@@ -1717,7 +2158,7 @@ app.post("/v1/events/batch", async (c) => {
   // full batch). The guard still counts the batched lookups' real
   // rows_read, and the mid-batch re-checks below are unchanged.
   const testing = c.env.MESSAGES_PLAINTEXT === "1";
-  const metas = await Promise.all(events.map((e) => messageMeta(device.id, e)));
+  const metas = await Promise.all(events.map((e) => eventMeta(device.id, e)));
   const dedup = await preloadBatchDedup(
     c.env,
     device.id,
@@ -1851,11 +2292,12 @@ app.post("/v1/devices/:id/hold/import", async (c) => {
           capturedAt: String(o?.capturedAt ?? ""),
           payload: o?.payload,
           clientId: typeof o?.clientId === "string" ? o.clientId : undefined,
+          source: typeof o?.source === "string" ? o.source : undefined,
         },
         now,
       ),
     );
-    const metas = await Promise.all(events.map((e) => messageMeta(deviceId, e)));
+    const metas = await Promise.all(events.map((e) => eventMeta(deviceId, e)));
     const dedup = await preloadBatchDedup(
       c.env,
       deviceId,
@@ -2039,7 +2481,7 @@ app.post("/v1/maint/backfill", async (c) => {
     } catch {
       payload = {};
     }
-    const { source, dedupKey } = await messageMeta(r.device_id, {
+    const { source, dedupKey } = await eventMeta(r.device_id, {
       kind: "message",
       capturedAt: r.captured_at,
       payload,
@@ -2391,9 +2833,10 @@ app.put("/v1/devices/:id/rules", async (c) => {
       .run();
   }
   if (body?.captureSettings && typeof body.captureSettings === "object") {
-    // Partial update: merge over the stored settings so omitted fields keep
-    // their current values instead of resetting to defaults.
-    const merged = parseCapture(JSON.stringify(body.captureSettings), parseCapture(owned.capture_settings));
+    // Partial update: merge over the stored config so omitted fields keep
+    // their current values instead of resetting to defaults. The version
+    // bumps (unless a higher one is supplied) so the child re-applies.
+    const merged = applyRemoteConfigUpdate(parseCapture(owned.capture_settings), body.captureSettings);
     await c.env.DB.prepare("UPDATE devices SET capture_settings = ? WHERE id = ?")
       .bind(JSON.stringify(merged), deviceId)
       .run();
@@ -2410,7 +2853,54 @@ app.put("/v1/devices/:id/rules", async (c) => {
   });
 });
 
-// The monitored device fetches its own block list + capture settings.
+// Parent reads a device's full remote config (the extended captureSettings
+// the child receives in GET /v1/rules).
+app.get("/v1/devices/:id/config", async (c) => {
+  const accountId = await requireAccount(c);
+  if (!accountId) return c.json({ error: "unauthorized" }, 401);
+  const deviceId = c.req.param("id");
+  const owned = await c.env.DB.prepare(
+    "SELECT id, capture_settings FROM devices WHERE id = ? AND account_id = ?",
+  )
+    .bind(deviceId, accountId)
+    .first<{ id: string; capture_settings: string | null }>();
+  if (!owned) return c.json({ error: "not_found" }, 404);
+  const captureSettings = parseCapture(owned.capture_settings);
+  return c.json({ deviceId, captureSettings, config: captureSettings });
+});
+
+// Parent updates a device's remote config. Partial updates merge over the
+// stored config; values are validated (types) and clamped server-side. The
+// version auto-increments unless a higher version is supplied. Accepts the
+// config bare, or wrapped as { captureSettings: {...} } / { config: {...} }.
+app.put("/v1/devices/:id/config", async (c) => {
+  const accountId = await requireAccount(c);
+  if (!accountId) return c.json({ error: "unauthorized" }, 401);
+  const deviceId = c.req.param("id");
+  const owned = await c.env.DB.prepare(
+    "SELECT id, capture_settings FROM devices WHERE id = ? AND account_id = ?",
+  )
+    .bind(deviceId, accountId)
+    .first<{ id: string; capture_settings: string | null }>();
+  if (!owned) return c.json({ error: "not_found" }, 404);
+  const raw = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
+  if (!raw || typeof raw !== "object") return c.json({ error: "invalid_body" }, 400);
+  const update =
+    raw.captureSettings && typeof raw.captureSettings === "object"
+      ? raw.captureSettings
+      : raw.config && typeof raw.config === "object"
+        ? raw.config
+        : raw;
+  if (!validateRemoteConfigUpdate(update)) return c.json({ error: "invalid_body" }, 400);
+  const merged = applyRemoteConfigUpdate(parseCapture(owned.capture_settings), update);
+  await c.env.DB.prepare("UPDATE devices SET capture_settings = ? WHERE id = ?")
+    .bind(JSON.stringify(merged), deviceId)
+    .run();
+  return c.json({ deviceId, captureSettings: merged, config: merged });
+});
+
+// The monitored device fetches its own block list + remote config (extended
+// captureSettings, legacy flat media fields mirrored for older children).
 app.get("/v1/rules", async (c) => {
   const token = bearer(c.req.header("authorization"));
   if (!token) return c.json({ error: "invalid_device_token" }, 401);
@@ -2429,7 +2919,7 @@ app.get("/v1/rules", async (c) => {
   });
 });
 
-// --- Remote commands (lock / unlock) ----------------------------------------
+// --- Remote commands (lock / unlock / capture_now / status_now / sync_now) --
 
 app.post("/v1/devices/:id/commands", async (c) => {
   const accountId = await requireAccount(c);
@@ -2441,7 +2931,7 @@ app.post("/v1/devices/:id/commands", async (c) => {
   if (!owned) return c.json({ error: "not_found" }, 404);
   const body = await c.req.json().catch(() => null);
   const type = String(body?.type ?? "");
-  if (type !== "lock" && type !== "unlock") return c.json({ error: "invalid_body" }, 400);
+  if (!(COMMAND_TYPES as readonly string[]).includes(type)) return c.json({ error: "invalid_body" }, 400);
   const id = crypto.randomUUID();
   await c.env.DB.prepare(
     "INSERT INTO commands (id, device_id, type, created_at) VALUES (?, ?, ?, ?)",
@@ -2484,6 +2974,47 @@ app.post("/v1/commands/ack", async (c) => {
       .run();
   }
   return c.json({ acked: ids.length });
+});
+
+// --- Child OTA update manifest ----------------------------------------------
+// The APK is hosted at an external https URL (uploaded by the owner); this
+// server only stores/serves the owner-signed manifest (see
+// validateAppUpdateManifest). One manifest per app ("child" only).
+
+// Parent sets/replaces the child update manifest.
+app.put("/v1/app-update", async (c) => {
+  const accountId = await requireAccount(c);
+  if (!accountId) return c.json({ error: "unauthorized" }, 401);
+  const body = await c.req.json().catch(() => null);
+  const checked = validateAppUpdateManifest(body);
+  if (!checked.ok) return c.json({ error: "invalid_body" }, 400);
+  await ensureAppUpdateTable(c.env.DB);
+  const updatedAt = new Date().toISOString();
+  await c.env.DB.prepare(
+    `INSERT INTO app_updates (app, manifest, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(app) DO UPDATE SET manifest = excluded.manifest, updated_at = excluded.updated_at`,
+  )
+    .bind(checked.manifest.app, JSON.stringify(checked.manifest), updatedAt)
+    .run();
+  return c.json({ ...checked.manifest, updatedAt });
+});
+
+// The monitored device polls for an update. 204 = no manifest set.
+app.get("/v1/app-update", async (c) => {
+  const token = bearer(c.req.header("authorization"));
+  if (!token) return c.json({ error: "invalid_device_token" }, 401);
+  const dev = await c.env.DB.prepare("SELECT id FROM devices WHERE device_token_hash = ?")
+    .bind(await hashToken(token))
+    .first<{ id: string }>();
+  if (!dev) return c.json({ error: "invalid_device_token" }, 401);
+  const appName = c.req.query("app") ?? "child";
+  if (appName !== "child") return c.json({ error: "unknown_app" }, 404);
+  await ensureAppUpdateTable(c.env.DB);
+  const row = await c.env.DB.prepare("SELECT manifest, updated_at FROM app_updates WHERE app = ?")
+    .bind(appName)
+    .first<{ manifest: string; updated_at: string }>();
+  if (!row) return c.body(null, 204);
+  return c.json({ ...JSON.parse(row.manifest), updatedAt: row.updated_at });
 });
 
 // --- Live screen relay (WebSocket) ------------------------------------------

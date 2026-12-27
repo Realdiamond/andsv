@@ -2859,3 +2859,170 @@ select:focus {
   cursor: pointer;
   flex: none;
 }
+
+/* ---------- Videos (Media tab) ---------- */
+.media-video-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 0.9rem;
+}
+.media-video {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.media-video-player {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  background: #000;
+}
+.media-video-placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border: none;
+  border-radius: 0;
+  background: var(--sunk);
+  color: var(--ink-2);
+  font-weight: 650;
+  cursor: pointer;
+  box-shadow: none;
+}
+.media-video-placeholder:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+.media-video-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 0.7rem;
+}
+.media-video-name {
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.media-video-meta .row-sub {
+  margin-left: auto;
+  flex: none;
+}
+
+/* ---------- Alert summary/generic filters ---------- */
+.alert-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0.7rem 0 0.2rem;
+}
+.msg-tag {
+  padding: 0.05rem 0.45rem;
+  border-radius: var(--r-full);
+  background: var(--sunk);
+  color: var(--ink-2);
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+/* ---------- Current activity badge ---------- */
+.badge.activity-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ---------- Remote config panel ---------- */
+.remote-json-label {
+  display: block;
+  margin: 1rem 0 0.4rem;
+  font-weight: 650;
+  color: var(--ink-2);
+}
+.remote-json {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.7rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  resize: vertical;
+}
+.remote-ota {
+  margin-top: 1rem;
+}
+.remote-ota-value {
+  word-break: break-all;
+}
+
+/* ---------- SMS / contacts / calendar / installed apps ---------- */
+.data-section-title {
+  margin: 1.1rem 0 0.2rem;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--ink-2);
+}
+.data-section-title:first-child {
+  margin-top: 0.4rem;
+}
+.data-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  margin-top: 0.9rem;
+}
+.data-row-sub {
+  white-space: normal;
+  word-break: break-word;
+}
+.row-removed {
+  opacity: 0.62;
+}
+.row-tag {
+  margin-left: 0.5rem;
+  vertical-align: middle;
+}
+.sms-dir-in {
+  background: var(--primary-wash);
+  color: var(--primary);
+}
+.sms-dir-out {
+  background: var(--sunk);
+  color: var(--ink-2);
+}
+.panel-head .icon-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--ink-2);
+  box-shadow: none;
+}
+.panel-head .panel-head-meta + .icon-btn {
+  margin-left: 0;
+}
+.panel-head .icon-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}

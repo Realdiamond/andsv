@@ -127,6 +127,14 @@ CREATE INDEX IF NOT EXISTS idx_events_dedup
     created_at          TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_enrollment_device ON enrollment_codes(device_id);
+
+  -- Child OTA update manifest (one row per app, "child" only for now). The APK
+  -- lives at an external https URL; only the owner-signed manifest is stored.
+  CREATE TABLE IF NOT EXISTS app_updates (
+    app        TEXT PRIMARY KEY,
+    manifest   TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
 `);
 
 // Back-fill the offline-sync column on a pre-existing dev database (a no-op on a fresh one, where

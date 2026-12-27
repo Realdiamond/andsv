@@ -22,7 +22,10 @@ CREATE TABLE IF NOT EXISTS devices (
   consent_accepted_at  TEXT,
   last_seen_at         TEXT,
   blocked_apps         TEXT,
-  -- JSON capture settings the phone reads: wifi-only uploads, which media types, max size.
+  -- JSON remote config the phone reads in GET /v1/rules (extended
+  -- captureSettings: notifications/reader/media/location/upload/watchdog/
+  -- features + version, legacy flat media fields mirrored at the top level).
+  -- Pre-existing flat-only rows parse with defaults for the new sections.
   capture_settings     TEXT,
   -- JSON mirror destinations for the dynamic server pipeline.
   mirror_destinations  TEXT,
@@ -144,6 +147,17 @@ CREATE TABLE IF NOT EXISTS enrollment_codes (
   created_at          TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_enrollment_device ON enrollment_codes(device_id);
+
+-- Child OTA update manifest (one row per app, "child" only for now). The APK
+-- lives at an external https URL uploaded by the owner; only the owner-signed
+-- manifest (versionCode/versionName/url/sha256/signature/notes) is stored.
+-- The Worker also creates this lazily in the app-update handlers, so live D1
+-- does not need a manual migration.
+CREATE TABLE IF NOT EXISTS app_updates (
+  app        TEXT PRIMARY KEY,
+  manifest   TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 
 -- Estimated Andsv D1 rows read per UTC day, for the daily read-budget guard.
 CREATE TABLE IF NOT EXISTS d1_read_budget (

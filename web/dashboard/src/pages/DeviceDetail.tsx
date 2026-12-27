@@ -42,6 +42,11 @@ import {
   AlertTriangle,
   Image as ImageIcon,
   ChevronsDown,
+  MessagesSquare,
+  ContactRound,
+  CalendarDays,
+  HardDrive,
+  Signal,
   type LucideIcon,
 } from "lucide-react";
 import { useAuth } from "../auth.tsx";
@@ -80,6 +85,20 @@ import {
 import { LiveScreen } from "../components/LiveScreen.tsx";
 import { Watchlist } from "../components/Watchlist.tsx";
 import { Media } from "../components/Media.tsx";
+import { RemotePanel } from "../components/RemotePanel.tsx";
+import {
+  CalendarPanel,
+  ContactsPanel,
+  InstalledAppsPanel,
+  SmsPanel,
+} from "../components/DeviceData.tsx";
+import { deviceInfoOf, formatBytes } from "../lib/deviceData.ts";
+import {
+  alertTagsOf,
+  alertVisible,
+  countAlertTags,
+  currentActivityOf,
+} from "../lib/deviceFilters.ts";
 import {
   appName,
   appValuesForLabel,
@@ -548,6 +567,9 @@ type TabId =
   | "chats"
   | "notifications"
   | "calls"
+  | "sms"
+  | "contacts"
+  | "calendar"
   | "watchlist"
   | "location"
   | "media"
@@ -563,6 +585,11 @@ const TABS: { id: TabId; label: string; icon: LucideIcon; primary?: boolean }[] 
   { id: "notifications", label: "Alerts", icon: Bell, primary: true },
   { id: "calls", label: "Calls", icon: Phone, primary: true },
   { id: "location", label: "Location", icon: MapPin, primary: true },
+  // SMS / contacts / calendar live under More (and the mobile drawer) so the
+  // primary bar keeps its five everyday tabs; each loads only when opened.
+  { id: "sms", label: "SMS", icon: MessagesSquare },
+  { id: "contacts", label: "Contacts", icon: ContactRound },
+  { id: "calendar", label: "Calendar", icon: CalendarDays },
   { id: "watchlist", label: "Watchlist", icon: Eye },
   { id: "media", label: "Media", icon: ImageIcon },
   { id: "apps", label: "Apps", icon: AppWindow },
@@ -823,6 +850,10 @@ export function DeviceDetail() {
   const [threadSearch, setThreadSearch] = useState("");
   const [moreOpen, setMoreOpen] = useState(false);
   const [notifSearch, setNotifSearch] = useState("");
+  // Every-notification capture: the phone sends summary/generic alerts too.
+  // They show by default; these toggles hide them in this tab only.
+  const [hideSummaryAlerts, setHideSummaryAlerts] = useState(false);
+  const [hideGenericAlerts, setHideGenericAlerts] = useState(false);
   const [callSearch, setCallSearch] = useState("");
   // "Load all calls" header icon: pages every call in the current day filter,
   // 3,000 per batch, until the server runs out (search then covers all of
@@ -963,7 +994,7 @@ export function DeviceDetail() {
           const by = (kind: string) => evs.filter((e) => e.kind === kind);
           const msgs = by("message") as EventEnvelope<MessagePayload>[];
           setChatMsgs((prev) => mergeMsgs(prev, msgs.filter((e) => (e.source ?? e.payload.source) === "chat")));
-          setNotifMsgs((prev) => mergeMsgs(prev, msgs.filter((e) => (e.source ?? e.payload.source) !== "chat" && (e.source ?? e.payload.source) !== "raw")));
+          setNotifMsgs((prev) => mergeMsgs(prev, msgs.filter((e) => (e.source ?? e.payload.source) !== "chat" && (e.source ?? e.payload.source) !== "raw" && (e.source ?? e.payload.source) !== "sms")));
           setCalls((prev) => mergeEvents(prev, by("call") as EventEnvelope<CallPayload>[], 100));
           setMediaEvents((prev) => mergeEvents(prev, by("media") as EventEnvelope<MediaPayload>[], 100));
           setEvents((prev) => mergeEvents(prev, by("location") as EventEnvelope<LocationPayload>[], 200));
@@ -1190,7 +1221,8 @@ export function DeviceDetail() {
         setBlocked(snap.device?.blockedApps ?? []);
         setAllDevices(snap.allDevices);
         setChatMsgs(snap.chatMsgs);
-        setNotifMsgs(snap.notifMsgs);
+        // Drop any SMS a snapshot saved before SMS got its own tab.
+        setNotifMsgs(snap.notifMsgs.filter((e) => (e.source ?? e.payload.source) !== "sms"));
         setCalls(snap.calls);
         setMediaEvents(snap.mediaEvents);
         setEvents(snap.locations);
@@ -1529,14 +1561,16 @@ export function DeviceDetail() {
   // (so the 10s poll can't clobber a change in flight).
   useEffect(() => {
     if (!captureLoaded.current && device?.captureSettings) {
-      setCapture(device.captureSettings);
+      // Settings saved before video capture have no captureVideo: on.
+      setCapture({ captureVideo: true, ...device.captureSettings });
       captureLoaded.current = true;
     }
   }, [device]);
 
   function saveCapture(next: CaptureSettings) {
-    setCapture(next);
-    api.setCaptureSettings(id, next).catch(() => {});
+    const normalized = { captureVideo: true, ...next };
+    setCapture(normalized);
+    api.setCaptureSettings(id, normalized).catch(() => {});
   }
 
   // How many matches landed today, for the Watchlist nav badge. Recomputed, never stored, so it
@@ -2025,13 +2059,19 @@ export function DeviceDetail() {
   }, [effectiveDay, activeApp]);
 
   const notifQuery = notifSearch.trim().toLowerCase();
-  const notifFiltered = notifMsgs.filter((m) => {
+  const notifBase = notifMsgs.filter((m) => {
     if (!onDay(m.capturedAt)) return false;
     if (!notifQuery) return true;
     const sender = (m.payload.sender ?? "").toLowerCase();
     const text = (m.payload.text ?? "").toLowerCase();
     return sender.includes(notifQuery) || text.includes(notifQuery) || appName(m.payload.app).toLowerCase().includes(notifQuery);
   });
+  // Summary/generic counts follow the day + search filter, so the toggle
+  // labels say how many of the alerts in view they would hide.
+  const notifTagCounts = countAlertTags(notifBase.map((m) => m.payload));
+  const notifFiltered = notifBase.filter((m) =>
+    alertVisible(m.payload, { hideSummary: hideSummaryAlerts, hideGeneric: hideGenericAlerts }),
+  );
 
   const callQuery = callSearch.trim().toLowerCase();
   const callsFiltered = calls.filter((c) => {
@@ -2194,6 +2234,12 @@ export function DeviceDetail() {
   // Setup checklist: which phone permissions the device last reported, and whether the capture
   // services are actually running.
   const perms = statusEvt?.payload.permissions;
+  // Current activity from the latest status check-in (foreground app, window
+  // title, config/app version). Empty for older phones: nothing extra renders.
+  const activity = currentActivityOf(statusEvt?.payload);
+  // Storage / network / carrier from the latest status check-in, when the
+  // phone reports them. Empty for older phones: no extra badges.
+  const deviceInfo = deviceInfoOf(statusEvt?.payload);
   const setupRows = perms ? buildSetupRows(perms) : [];
   const setupOn = setupRows.filter((r) => r.on).length;
   const setupOff = setupRows.length - setupOn;
@@ -2408,6 +2454,38 @@ export function DeviceDetail() {
                 <span className="badge setup-chip">
                   <ListChecks />
                   Setup {setupOn}/{setupRows.length}
+                </span>
+              )}
+              {activity.foregroundApp && (
+                <span className="badge activity-badge" data-testid="current-activity">
+                  <AppWindow />
+                  Now: {appName(activity.foregroundApp)}
+                  {activity.windowTitle ? ` — ${activity.windowTitle}` : ""}
+                </span>
+              )}
+              {activity.configVersion !== undefined && (
+                <span className="badge" data-testid="config-version">
+                  Config v{activity.configVersion}
+                </span>
+              )}
+              {activity.appVersion && (
+                <span className="badge" data-testid="app-version">
+                  Andsv {activity.appVersion}
+                </span>
+              )}
+              {deviceInfo.storageFreeBytes !== undefined && (
+                <span className="badge" data-testid="storage-free">
+                  <HardDrive />
+                  {formatBytes(deviceInfo.storageFreeBytes)} free
+                  {deviceInfo.storageTotalBytes !== undefined
+                    ? ` of ${formatBytes(deviceInfo.storageTotalBytes)}`
+                    : ""}
+                </span>
+              )}
+              {(deviceInfo.networkType || deviceInfo.carrier) && (
+                <span className="badge" data-testid="network-info">
+                  <Signal />
+                  {[deviceInfo.carrier, deviceInfo.networkType].filter(Boolean).join(" · ")}
                 </span>
               )}
             </div>
@@ -2869,9 +2947,38 @@ export function DeviceDetail() {
                     )}
                     <DaySelect value={effectiveDay} onChange={setDayFilter} days={dayOptions} />
                   </div>
+                  <div className="alert-filters" data-testid="alert-filters">
+                    <button
+                      type="button"
+                      className={`chip ${hideSummaryAlerts ? "active" : ""}`}
+                      aria-pressed={hideSummaryAlerts}
+                      onClick={() => setHideSummaryAlerts((v) => !v)}
+                    >
+                      {hideSummaryAlerts ? "Summaries hidden" : "Hide summaries"}
+                      {notifTagCounts.summary > 0 ? ` (${notifTagCounts.summary})` : ""}
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip ${hideGenericAlerts ? "active" : ""}`}
+                      aria-pressed={hideGenericAlerts}
+                      onClick={() => setHideGenericAlerts((v) => !v)}
+                    >
+                      {hideGenericAlerts ? "Generic hidden" : "Hide generic"}
+                      {notifTagCounts.generic > 0 ? ` (${notifTagCounts.generic})` : ""}
+                    </button>
+                    {(hideSummaryAlerts || hideGenericAlerts) && (
+                      <span className="muted">
+                        Showing {notifFiltered.length} of {notifBase.length} alerts
+                      </span>
+                    )}
+                  </div>
                   {notifFiltered.length === 0 ? (
                     <p className="panel-empty">
-                      {notifSearch ? `No alerts match "${notifSearch}".` : "No alerts since the chosen day."}
+                      {notifSearch
+                        ? `No alerts match "${notifSearch}".`
+                        : notifBase.length > 0
+                          ? "Every alert here is hidden by the summary/generic toggles above."
+                          : "No alerts since the chosen day."}
                     </p>
                   ) : (
                     <ul className="messages-list" data-testid="notif-list">
@@ -2890,6 +2997,12 @@ export function DeviceDetail() {
                               <div className="msg-head">
                                 <span className="msg-sender">{m.payload.sender ?? "Unknown"}</span>
                                 <span className="msg-app">{appName(m.payload.app)}</span>
+                                {alertTagsOf(m.payload).summary && (
+                                  <span className="msg-tag">Summary</span>
+                                )}
+                                {alertTagsOf(m.payload).generic && (
+                                  <span className="msg-tag">Generic</span>
+                                )}
                                 <span className="msg-time">{shortTime(m.capturedAt)}</span>
                               </div>
                               <div className="msg-text">{m.payload.text}</div>
@@ -3011,6 +3124,11 @@ export function DeviceDetail() {
               )}
             </section>
           )}
+
+          {/* ------------------------------------------------- SMS / Contacts / Calendar */}
+          {tab === "sms" && <SmsPanel deviceId={id} />}
+          {tab === "contacts" && <ContactsPanel deviceId={id} />}
+          {tab === "calendar" && <CalendarPanel deviceId={id} />}
 
           {/* ------------------------------------------------------------- Watchlist */}
           {tab === "watchlist" && (
@@ -3276,6 +3394,7 @@ export function DeviceDetail() {
                   </ul>
                 )}
               </section>
+              <InstalledAppsPanel deviceId={id} />
               <section className="panel">
                 <div className="panel-head">
                   <ShieldBan size={18} />
@@ -3405,6 +3524,10 @@ export function DeviceDetail() {
                       : ""}
                     Last checked {new Date(statusEvt!.capturedAt).toLocaleString()}
                     {statusEvt!.payload.appVersion ? ` · Andsv ${statusEvt!.payload.appVersion}` : ""}
+                    {activity.configVersion !== undefined ? ` · Config v${activity.configVersion}` : ""}
+                    {activity.foregroundApp
+                      ? ` · Now in ${appName(activity.foregroundApp)}${activity.windowTitle ? ` — ${activity.windowTitle}` : ""}`
+                      : ""}
                   </p>
                 </>
               )}
@@ -3438,6 +3561,13 @@ export function DeviceDetail() {
                   <div><div className="toggle-title">Photos</div><div className="toggle-sub">WhatsApp photos</div></div>
                   <label className={`switch ${capture.capturePhotos ? "active" : ""}`}>
                     <input type="checkbox" checked={capture.capturePhotos} onChange={(e) => saveCapture({ ...capture, capturePhotos: e.target.checked })} />
+                    <span className="switch-track" />
+                  </label>
+                </li>
+                <li className="toggle-row">
+                  <div><div className="toggle-title">Videos</div><div className="toggle-sub">WhatsApp videos</div></div>
+                  <label className={`switch ${capture.captureVideo !== false ? "active" : ""}`}>
+                    <input type="checkbox" checked={capture.captureVideo !== false} onChange={(e) => saveCapture({ ...capture, captureVideo: e.target.checked })} />
                     <span className="switch-track" />
                   </label>
                 </li>
@@ -3486,6 +3616,11 @@ export function DeviceDetail() {
                 )}
               </ul>
             </section>
+            <RemotePanel
+              deviceId={id}
+              appVersion={activity.appVersion}
+              configVersion={activity.configVersion}
+            />
             <section className="panel" data-testid="server-list">
               <div className="panel-head">
                 <Server size={18} />
@@ -3640,6 +3775,27 @@ export function DeviceDetail() {
                 <dd>{device?.consentAcceptedAt ? new Date(device.consentAcceptedAt).toLocaleString() : "Not yet"}</dd>
                 <dt>Last seen</dt>
                 <dd>{device?.lastSeenAt ? new Date(device.lastSeenAt).toLocaleString() : "Never"}</dd>
+                {activity.foregroundApp && (
+                  <>
+                    <dt>Current app</dt>
+                    <dd>
+                      {appName(activity.foregroundApp)}
+                      {activity.windowTitle ? ` — ${activity.windowTitle}` : ""}
+                    </dd>
+                  </>
+                )}
+                {activity.appVersion && (
+                  <>
+                    <dt>App version</dt>
+                    <dd>Andsv {activity.appVersion}</dd>
+                  </>
+                )}
+                {activity.configVersion !== undefined && (
+                  <>
+                    <dt>Config version</dt>
+                    <dd>v{activity.configVersion}</dd>
+                  </>
+                )}
               </dl>
               <p className="muted">
                 Re-link to pair the app again, for example after reinstalling it on the phone. Delete removes

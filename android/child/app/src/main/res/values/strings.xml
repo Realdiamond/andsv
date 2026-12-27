@@ -2,13 +2,13 @@
 <resources>
     <string name="app_name">Andsv</string>
 
-    <string name="pairing_explainer">Enter the code and connect</string>
+    <string name="pairing_explainer">Andsv monitors this phone openly. With your agreement it captures: location, app usage and the app currently in use, notifications from all apps, messages read from the screen in chat apps, SMS text messages, contacts, calendar events, the list of installed apps, call history, and photos, voice notes, videos, documents and call recordings from messaging apps. A permanent "Monitoring is on" notice stays visible while it runs. Enter the pairing code to connect.</string>
 
     <string name="server_label">Main server (set by owner)</string>
     <string name="server_hint">https://your-andsv-server</string>
     <string name="code_label">Pairing code</string>
     <string name="code_hint">8-digit code</string>
-    <string name="consent_label">I understand and I agree to it.</string>
+    <string name="consent_label">I understand Andsv will capture my location, app use, notifications, on-screen chat messages, SMS text messages, contacts, calendar events, installed apps list, call history and messaging media as described above, and I agree to it.</string>
     <string name="pair_button">Connect</string>
 
     <string name="must_consent">You must agree before connecting.</string>
@@ -22,17 +22,17 @@
     <string name="grant_notifications">Grant notification access (needed for message monitoring)</string>
     <string name="grant_accessibility">Grant accessibility access (read chats as they are opened)</string>
     <string name="grant_all_files">Grant all-files access (collect WhatsApp photos, voice notes and recordings)</string>
-    <string name="accessibility_description">Reads messages from the screen with consent.</string>
+    <string name="accessibility_description">Andsv reads messages from the screen in chat apps, and which app is in use, with consent, so they can be shown to the person monitoring this phone.</string>
     <string name="allow_screen">Allow screen sharing</string>
     <string name="screen_channel">Screen sharing</string>
     <string name="screen_notice_title">Screen sharing is on</string>
     <string name="screen_notice_text">This phone\'s screen can be viewed and controlled.</string>
     <string name="enable_admin">Enable remote lock (device admin)</string>
     <string name="allow_background">Allow Andsv to run in the background (stops the phone pausing it)</string>
-    <string name="admin_explanation">Lets your phone enable Admin privilege</string>
+    <string name="admin_explanation">Lets Andsv lock this phone remotely when the person monitoring it asks.</string>
 
     <string name="notice_title">Monitoring is on</string>
-    <string name="notice_text">Location, apps, messages, calls and screen may be enabled</string>
+    <string name="notice_text">Location, apps, messages, SMS, contacts, calendar, calls and screen may be enabled</string>
     <string name="notice_channel">Monitoring notice</string>
     <string name="notice_desc">A reminder that this phone is being Active.</string>
 
@@ -64,4 +64,23 @@
     <string name="export_queue_failed">Export failed: %1$s</string>
     <string name="no_error">No error has been recorded. If screen sharing closes the app, come back here and the error will show.</string>
     <string name="last_error_title">Last error — screenshot or copy</string>
+
+    <!-- Guided permission setup -->
+    <string name="setup_title">Permissions &amp; setup</string>
+    <string name="setup_banner">Setup is not finished: %1$d of %2$d permissions granted. Tap Continue setup to grant the rest.</string>
+    <string name="setup_all_granted">All permissions granted. Monitoring can capture everything it is set up for.</string>
+    <string name="setup_accept_all">Accept everything</string>
+    <string name="setup_continue">Continue setup</string>
+    <string name="setup_grant">Grant</string>
+    <string name="setup_open_settings">Open settings</string>
+    <string name="check_updates">Check for updates</string>
+    <string name="update_available_title">Update available</string>
+    <string name="update_available_message">Andsv %1$s is available.\n\n%2$s</string>
+    <string name="update_install">Install now</string>
+    <string name="update_later">Later</string>
+    <string name="update_dismiss">Dismiss</string>
+    <string name="update_downloading">Downloading and verifying update…</string>
+    <string name="update_failed">Update failed: %1$s</string>
+    <string name="update_none">Andsv is up to date.</string>
+    <string name="update_needs_permission">Android needs your permission for Andsv to install updates. Allow "Install unknown apps" for Andsv, then tap Install again.</string>
 </resources>

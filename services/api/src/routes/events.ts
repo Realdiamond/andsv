@@ -4,7 +4,8 @@ import { z } from "zod";
 import { db } from "../db.ts";
 import { requireAccount, bearerToken } from "../auth.ts";
 import { hashToken, encryptJson, decryptJson } from "../crypto.ts";
-import { isEventKind, isSensitiveKind, parseCaptureSettings } from "../shared.ts";
+import { isEventKind, isSensitiveKind } from "../shared.ts";
+import { parseRemoteConfig } from "../remote-config.ts";
 import type { EventKind } from "../shared.ts";
 import { parseBlocked, toSummary, SELECT_COLS } from "./devices.ts";
 
@@ -28,6 +29,8 @@ const eventSchema = z.object({
   kind: z.string().optional().nullable(),
   capturedAt: z.string().optional().nullable(),
   payload: z.unknown(),
+  // Source tag ("sms", "contacts", ...); may also ride inside the payload.
+  source: z.string().max(80).optional().nullable(),
   // Offline sync: a stable id the device assigns so a re-sent event is de-duplicated, not stored twice.
   clientId: z.string().min(1).max(80).optional(),
 });
@@ -36,12 +39,6 @@ const batchSchema = z.object({
   events: z.array(eventSchema).min(1).max(200),
 });
 
-/**
- * For a message event, derive the plaintext source tag ("chat" from the on-screen reader, else
- * "notification") and a content fingerprint that folds the capture day, so the reader re-reading
- * the same visible screen is collapsed while a genuine repeat on another day is kept. Non-message
- * kinds get neither (locations and usage are legitimately dense).
- */
 /**
  * Plaintext app tag for filtered loading: the payload's app/package value, kept
  * exactly as the phone sent it (the parent filter values come from the same
@@ -62,27 +59,112 @@ export function parseAppFilter(raw: string | undefined): string[] {
   return [...new Set(raw.split(",").map((v) => v.trim()).filter(Boolean))].slice(0, 20);
 }
 
-function messageMeta(
+// Kinds added with SMS/contacts/calendar/installed-apps capture, mapped to
+// their canonical plaintext source tag. The tag is stored whatever the child
+// sent (payload.source, top-level source, or neither), so kind/source filters
+// always find these rows under the contract values.
+const NEW_KIND_SOURCE: Record<string, string> = {
+  contact: "contacts",
+  calendar: "calendar",
+  apps: "installed",
+};
+
+// Payload keys that describe the sync itself, not the captured content; they
+// are left out of the dedup fingerprint so a periodic re-sync of unchanged
+// contacts/calendar/apps collapses instead of storing a copy every time.
+// Everything else counts: an edited contact or calendar event fingerprints
+// differently and is stored as a new row (history kept, nothing dropped).
+const VOLATILE_PAYLOAD_KEYS = new Set(["syncedAt", "syncAt", "reportedAt", "generatedAt", "capturedAt"]);
+
+function canonicalJson(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
+  if (Array.isArray(v)) return `[${v.map(canonicalJson).join(",")}]`;
+  const entries = Object.entries(v as Record<string, unknown>)
+    .filter(([, val]) => val !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, val]) => `${JSON.stringify(k)}:${canonicalJson(val)}`).join(",")}}`;
+}
+
+function dedupPayload(payload: unknown): unknown {
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return payload ?? null;
+  const out: Record<string, unknown> = {};
+  for (const [k, val] of Object.entries(payload as Record<string, unknown>)) {
+    if (!VOLATILE_PAYLOAD_KEYS.has(k)) out[k] = val;
+  }
+  return out;
+}
+
+/** First present, non-empty payload field among `keys`, as a string. */
+function firstVal(p: Record<string, unknown>, keys: string[]): string {
+  for (const k of keys) {
+    const v = p[k];
+    if (v !== undefined && v !== null && v !== "") return String(v);
+  }
+  return "";
+}
+
+/**
+ * Derive the plaintext source tag and content fingerprint (dedup_key) for an
+ * event. Messages: "chat" (on-screen reader), "sms", "raw" (testing-only
+ * unfiltered capture), else "notification"; the fingerprint folds the capture
+ * day so the reader re-reading the same visible screen collapses while a
+ * genuine repeat on another day is kept. Contact/calendar/apps events get
+ * their canonical source and a fingerprint over the whole payload (minus
+ * sync-meta keys), so unchanged re-syncs and repeat SMS reconciles collapse
+ * while edits store as new rows. Other kinds get neither (locations and
+ * usage are legitimately dense). clientId dedup applies to every kind.
+ */
+function eventMeta(
   deviceId: string,
-  e: { kind: string; capturedAt: string; payload?: unknown },
+  e: { kind: string; capturedAt: string; payload?: unknown; source?: string | null },
 ): { source: string | null; dedupKey: string | null } {
+  const newSource = NEW_KIND_SOURCE[e.kind];
+  if (newSource) {
+    const parts = [deviceId, e.kind, newSource, canonicalJson(dedupPayload(e.payload))].join("\u0000");
+    return { source: newSource, dedupKey: createHash("sha256").update(parts).digest("hex") };
+  }
   if (e.kind !== "message") return { source: null, dedupKey: null };
   const p = (e.payload ?? {}) as Record<string, unknown>;
-  // "raw" is the testing-only unfiltered capture; keep it as its own source.
-  const source = p.source === "chat" ? "chat" : p.source === "raw" ? "raw" : "notification";
-  // Prefer the message's own in-app time as its identity; fall back to the capture day.
-  const timeKey = p.appTime ? String(p.appTime) : String(e.capturedAt).slice(0, 10);
-  const parts = [
-    deviceId,
-    source,
-    String(p.app ?? ""),
-    String(p.conversation ?? ""),
-    String(p.sender ?? ""),
-    String(p.direction ?? ""),
-    String(p.text ?? ""),
-    timeKey,
-    String(p.occurrence ?? 0),
-  ].join("\u0000");
+  const rawSource = typeof p.source === "string" ? p.source : typeof e.source === "string" ? e.source : undefined;
+  const source =
+    rawSource === "chat" ? "chat" : rawSource === "raw" ? "raw" : rawSource === "sms" ? "sms" : "notification";
+  let parts: string;
+  if (source === "sms") {
+    // SMS payloads may use provider field names (address/body/date, a stable
+    // message id) instead of the chat-reader shape; fold both spellings in so
+    // a backfill/reconcile repeat of the same SMS collapses, while distinct
+    // SMS (different id, address, body or date) never collide and drop.
+    const timeKey =
+      firstVal(p, ["appTime", "date", "timestamp", "sentAt", "receivedAt", "time"]) ||
+      String(e.capturedAt).slice(0, 10);
+    parts = [
+      deviceId,
+      source,
+      firstVal(p, ["smsId", "messageId", "id", "_id"]),
+      String(p.app ?? ""),
+      firstVal(p, ["conversation", "threadId", "thread", "address", "number", "phone"]),
+      firstVal(p, ["sender", "address", "number", "phone", "name"]),
+      firstVal(p, ["direction", "type"]),
+      firstVal(p, ["text", "body", "message"]),
+      timeKey,
+      String(p.occurrence ?? 0),
+    ].join("\u0000");
+  } else {
+    // Prefer the message's own in-app time as its identity; fall back to the capture day.
+    // (Unchanged from the original fingerprint so stored rows still dedup.)
+    const timeKey = p.appTime ? String(p.appTime) : String(e.capturedAt).slice(0, 10);
+    parts = [
+      deviceId,
+      source,
+      String(p.app ?? ""),
+      String(p.conversation ?? ""),
+      String(p.sender ?? ""),
+      String(p.direction ?? ""),
+      String(p.text ?? ""),
+      timeKey,
+      String(p.occurrence ?? 0),
+    ].join("\u0000");
+  }
   const dedupKey = createHash("sha256").update(parts).digest("hex");
   return { source, dedupKey };
 }
@@ -94,7 +176,7 @@ function messageMeta(
  */
 function insertEvent(
   deviceId: string,
-  input: { kind?: string | null; capturedAt?: string | null; payload?: unknown; clientId?: string },
+  input: { kind?: string | null; capturedAt?: string | null; payload?: unknown; clientId?: string; source?: string | null },
   now: string,
 ): { id: string; deduped: boolean } {
   const e = {
@@ -109,7 +191,7 @@ function insertEvent(
       .get(deviceId, e.clientId) as { id: string } | undefined;
     if (existing) return { id: existing.id, deduped: true };
   }
-  const { source, dedupKey } = messageMeta(deviceId, e);
+  const { source, dedupKey } = eventMeta(deviceId, e);
   if (dedupKey) {
     const dup = db
       .prepare("SELECT id FROM events WHERE device_id = ? AND dedup_key = ?")
@@ -117,7 +199,11 @@ function insertEvent(
     if (dup) return { id: dup.id, deduped: true };
   }
   const app = appOf(e.payload);
-  const sensitive = !isEventKind(e.kind) || isSensitiveKind(e.kind as EventKind);
+  // contact/calendar/apps carry private content and stay encrypted even if
+  // the shared kind list learns them without marking them sensitive.
+  const sensitive =
+    e.kind === "contact" || e.kind === "calendar" || e.kind === "apps" ||
+    !isEventKind(e.kind) || isSensitiveKind(e.kind as EventKind);
   const stored = sensitive ? encryptJson(e.payload) : JSON.stringify(e.payload ?? null);
   const id = randomUUID();
   db.prepare(
@@ -385,7 +471,9 @@ export function registerEventRoutes(app: FastifyInstance): void {
       | undefined;
     return reply.send({
       blockedApps: parseBlocked(row?.blocked_apps ?? null),
-      captureSettings: parseCaptureSettings(row?.capture_settings ?? null),
+      // Full remote config (extended captureSettings, legacy flat media
+      // fields mirrored at the top level for older child versions).
+      captureSettings: parseRemoteConfig(row?.capture_settings ?? null),
       // Legacy: servers come from the owner-signed list (GET /v1/server-list),
       // never from parent-managed rules. Always [].
       mirrorDestinations: [],

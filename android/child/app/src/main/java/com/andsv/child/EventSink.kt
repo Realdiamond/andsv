@@ -11,6 +11,14 @@ import java.util.UUID
  */
 object EventSink {
 
+    /** One event for [events] batch queueing. [clientId] is deterministic for capture kinds. */
+    data class CapturedEvent(
+        val kind: String,
+        val capturedAt: String,
+        val payload: JSONObject,
+        val clientId: String,
+    )
+
     private fun enqueue(context: Context, kind: String, capturedAt: String, payload: JSONObject, clientId: String? = null) {
         val store = Store(context)
         // Only buffer once the phone is paired somewhere — i.e. consent has been
@@ -32,6 +40,31 @@ object EventSink {
         SyncWorker.scheduleNow(context)
     }
 
+    /**
+     * Queue many deterministic-id events at once (SMS backfill, contacts /
+     * calendar sync): one destinations snapshot and one sync nudge for the
+     * whole batch instead of one per event. Returns false when nothing was
+     * queued because the phone is not paired anywhere yet, so callers do
+     * not mark anything as captured.
+     */
+    fun events(context: Context, batch: List<CapturedEvent>): Boolean {
+        if (batch.isEmpty()) return true
+        val store = Store(context)
+        if (!store.hasAnyPairedDestination) return false
+        synchronized(Store.destinationLock) {
+            val destinations = store.destinations()
+            for (event in batch) {
+                val payload = event.payload.toString()
+                for (destination in destinations) {
+                    Outbox.getFor(context, destination)
+                        .enqueue(event.clientId, event.kind, event.capturedAt, payload)
+                }
+            }
+        }
+        SyncWorker.scheduleNow(context)
+        return true
+    }
+
     fun message(
         context: Context,
         app: String,
@@ -43,12 +76,24 @@ object EventSink {
         conversation: String? = null,
         appTime: String? = null,
         occurrence: Int = 0,
+        // Every-notification capture tags: summaries and generic
+        // notifications are captured and labelled, never dropped.
+        isSummary: Boolean = false,
+        isGeneric: Boolean = false,
+        title: String? = null,
+        bigText: String? = null,
+        subText: String? = null,
     ) {
         val p = JSONObject().put("app", app).put("text", text)
         if (sender != null) p.put("sender", sender)
         if (source != null) p.put("source", source)
         if (direction != null) p.put("direction", direction)
         if (conversation != null) p.put("conversation", conversation)
+        if (isSummary) p.put("isSummary", true)
+        if (isGeneric) p.put("isGeneric", true)
+        if (!title.isNullOrBlank()) p.put("title", title)
+        if (!bigText.isNullOrBlank() && bigText != text) p.put("bigText", bigText)
+        if (!subText.isNullOrBlank()) p.put("subText", subText)
         // The message's own in-app timestamp as shown in the app (e.g. "12:43 p.m."), when we could
         // read it — a stable identity for de-duplication.
         if (appTime != null) p.put("appTime", appTime)
@@ -110,7 +155,24 @@ object EventSink {
         if (accuracyM != null) p.put("accuracyM", accuracyM.toDouble())
         // Human-readable area (e.g. "Ikeja, Lagos"), reverse-geocoded on the phone when available.
         if (place != null) p.put("place", place)
+        // Remember for the status payload ("last location").
+        try {
+            Store(context).lastLocationJson = JSONObject(p.toString())
+                .put("capturedAt", capturedAt).toString()
+        } catch (_: Throwable) {
+        }
         enqueue(context, "location", capturedAt, p)
+    }
+
+    /**
+     * A status event through the outbox (never lost offline): foreground
+     * app/window, battery, network, service states, last location,
+     * configVersion and appVersion — see Permissions.asJson. Used by the
+     * status_now command, foreground-change reporting and watchdog alerts
+     * (payload carries an "alert" field for those).
+     */
+    fun status(context: Context, payload: JSONObject, capturedAt: String) {
+        enqueue(context, "status", capturedAt, payload)
     }
 
     fun appUsage(context: Context, packageName: String, foregroundMs: Long, capturedAt: String) {

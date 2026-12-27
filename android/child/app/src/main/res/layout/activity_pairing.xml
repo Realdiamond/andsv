@@ -153,6 +153,55 @@
                 android:textSize="13sp" />
         </LinearLayout>
 
+        <!-- Guided permission setup: resumable checklist with checkmarks,
+             reachable on first open and later whenever anything is missing. -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_panel"
+            android:orientation="vertical"
+            android:padding="18dp">
+
+            <TextView
+                style="@style/Text.Andsv.Label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/setup_title" />
+
+            <TextView
+                android:id="@+id/setupBanner"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:lineSpacingExtra="3dp"
+                android:textColor="@color/ink_dim"
+                android:textSize="13sp" />
+
+            <LinearLayout
+                android:id="@+id/permissionsChecklist"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical" />
+
+            <Button
+                android:id="@+id/acceptAllButton"
+                style="@style/Widget.Andsv.Button.Primary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="@string/setup_accept_all" />
+
+            <Button
+                android:id="@+id/checkUpdatesButton"
+                style="@style/Widget.Andsv.Button.Secondary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="@string/check_updates" />
+        </LinearLayout>
+
         <!-- Permissions -->
         <LinearLayout
             android:layout_width="match_parent"

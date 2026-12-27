@@ -154,19 +154,50 @@ function tokenKey(s: ServerId): string {
   return `andsv_token_${encodeURIComponent(s)}`;
 }
 
+// Remote-config capture sections (inside captureSettings). Optional: settings
+// saved before these existed won't carry them — every switch defaults ON and
+// the numeric fields to the contract defaults (see lib/deviceData.ts).
+export interface SmsCaptureSection {
+  captureSms: boolean;
+  backfillLimit: number;
+  reconcileIntervalMin: number;
+}
+export interface ContactsCaptureSection {
+  captureContacts: boolean;
+  syncIntervalMin: number;
+}
+export interface CalendarCaptureSection {
+  captureCalendar: boolean;
+  syncIntervalMin: number;
+  pastDays: number;
+  futureDays: number;
+}
+export interface AppsCaptureSection {
+  captureInstalledApps: boolean;
+  syncIntervalMin: number;
+}
+
 export interface CaptureSettings {
   mediaWifiOnly: boolean;
   capturePhotos: boolean;
+  // WhatsApp videos. Optional: settings saved before video capture existed
+  // won't carry it (treated as on, like the other capture switches).
+  captureVideo?: boolean;
   captureVoice: boolean;
   captureCalls: boolean;
   captureDocuments: boolean;
   limitMediaSize: boolean;
   maxMediaMb: number;
+  sms?: SmsCaptureSection;
+  contacts?: ContactsCaptureSection;
+  calendar?: CalendarCaptureSection;
+  apps?: AppsCaptureSection;
 }
 
 export const DEFAULT_CAPTURE_SETTINGS: CaptureSettings = {
   mediaWifiOnly: true,
   capturePhotos: true,
+  captureVideo: true,
   captureVoice: true,
   captureCalls: true,
   captureDocuments: true,
@@ -209,6 +240,70 @@ export interface MessagePayload {
   source?: string; // "notification" | "chat"
   direction?: string; // "in" (received) | "out" (sent) — on-screen captures only
   conversation?: string; // chat title (contact/group), for grouping on-screen captures
+  // Every-notification capture tags: summary/group-summary alerts and generic
+  // ("new message" with no detail) alerts. The phone sends them all; the
+  // Alerts tab filters. Absent on older captures.
+  isSummary?: boolean;
+  isGeneric?: boolean;
+}
+
+// Payload of an SMS event: kind=message, source=sms. `type` is the Android SMS
+// provider type (1 inbox, 2 sent, 3 draft, 4 outbox, 5 failed, 6 queued) or a
+// string form of it; body/text and address/sender mirror each other.
+export interface SmsPayload {
+  address?: string;
+  body?: string;
+  text?: string;
+  sender?: string;
+  type?: number | string;
+  threadId?: number | string;
+  providerId?: number | string;
+  dateMs?: number;
+}
+
+// Payload of a contact event: kind=contact, source=contacts. One event per
+// changed contact; the newest event per contactId is the current state.
+export interface ContactPayload {
+  contactId?: number | string;
+  lookupKey?: string;
+  name?: string;
+  phones?: string[];
+  emails?: string[];
+  removed?: boolean;
+  hash?: string;
+}
+
+// Payload of a calendar event: kind=calendar, source=calendar. One event per
+// changed calendar entry; the newest event per eventId is the current state.
+export interface CalendarPayload {
+  eventId?: number | string;
+  calendarId?: number | string;
+  calendarName?: string;
+  title?: string;
+  description?: string;
+  location?: string;
+  beginMs?: number;
+  endMs?: number;
+  allDay?: boolean;
+  removed?: boolean;
+  hash?: string;
+}
+
+export interface InstalledApp {
+  name?: string;
+  package?: string;
+  versionName?: string;
+  versionCode?: number;
+  firstInstallMs?: number;
+  lastUpdateMs?: number;
+  system?: boolean;
+}
+
+// Payload of an installed-apps snapshot: kind=apps, source=installed. Each
+// event is the whole list; only the newest snapshot is current.
+export interface InstalledAppsPayload {
+  apps?: InstalledApp[];
+  hash?: string;
 }
 
 export interface AppUsagePayload {
@@ -250,6 +345,31 @@ export interface StatusPayload {
     }[];
   };
   appVersion?: string;
+  // Device info reported by newer phone builds. All optional; the nested
+  // storage/network/deviceInfo forms are accepted too (see lib/deviceData.ts).
+  storageFreeBytes?: number;
+  storageTotalBytes?: number;
+  networkType?: string;
+  carrier?: string;
+  storage?: { freeBytes?: number; totalBytes?: number };
+  network?: { type?: string; carrier?: string };
+  deviceInfo?: {
+    storageFreeBytes?: number;
+    storageTotalBytes?: number;
+    networkType?: string;
+    carrier?: string;
+  };
+  // Current activity, reported by newer phone builds. All optional: older
+  // phones omit them and the dashboard renders nothing extra. The nested
+  // currentActivity form is accepted too (see lib/deviceFilters.ts).
+  foregroundApp?: string; // package name (or friendly name) in the foreground
+  foregroundPackage?: string;
+  currentApp?: string;
+  windowTitle?: string; // title of the window/screen inside that app
+  configVersion?: number | string; // remote config version the phone is running
+  currentActivity?:
+    | string
+    | { app?: string; packageName?: string; windowTitle?: string; title?: string; configVersion?: number | string };
 }
 
 export interface EventEnvelope<P = unknown> {
@@ -312,7 +432,7 @@ export interface GeofencePayload {
 // separately from /v1/devices/:id/media/:eventId; this is just the metadata.
 export interface MediaPayload {
   key: string;
-  mediaType: string; // "photo" | "voice" | "call" | "document" | "file"
+  mediaType: string; // "photo" | "video" | "voice" | "call" | "document" | "file"
   contentType: string;
   size: number;
   app?: string;
@@ -363,6 +483,9 @@ async function req<T>(path: string, init: RequestInit = {}): Promise<T> {
   return body as T;
 }
 
+/** Commands the dashboard can queue for the phone (POST /v1/devices/:id/commands). */
+export type DeviceCommand = "lock" | "unlock" | "capture_now" | "status_now" | "sync_now";
+
 export const api = {
   signup: (email: string, password: string) =>
     req<{ accountId: string; token: string }>("/v1/accounts", {
@@ -396,10 +519,20 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ captureSettings }),
     }),
-  sendCommand: (id: string, type: "lock" | "unlock") =>
+  sendCommand: (id: string, type: DeviceCommand) =>
     req<{ id: string; type: string }>(`/v1/devices/${id}/commands`, {
       method: "POST",
       body: JSON.stringify({ type }),
+    }),
+  // Remote config for one device. GET returns { config, version?, updatedAt? }
+  // (a bare config object is also accepted by the panel); PUT takes { config }
+  // and returns the same shape. Parent-authenticated like the other device
+  // endpoints above.
+  getDeviceConfig: (id: string) => req<unknown>(`/v1/devices/${id}/config`),
+  setDeviceConfig: (id: string, config: Record<string, unknown>) =>
+    req<unknown>(`/v1/devices/${id}/config`, {
+      method: "PUT",
+      body: JSON.stringify({ config }),
     }),
   getEvents: (
     id: string,

@@ -50,9 +50,16 @@ class SyncWorker(appContext: Context, params: WorkerParameters) :
 
         /** Flush as soon as there is a connection. Coalesces with any already-scheduled flush. */
         fun scheduleNow(context: Context) {
+            // Retry base from remote config (WorkManager's own floor is
+            // 10s); exponential backoff from there.
+            val retryBaseSec = try {
+                Store(context).remoteConfig().uploadRetryBaseSec.coerceAtLeast(10)
+            } catch (_: Throwable) {
+                30
+            }
             val req = OneTimeWorkRequestBuilder<SyncWorker>()
                 .setConstraints(constraints())
-                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+                .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, retryBaseSec.toLong(), TimeUnit.SECONDS)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(UNIQUE_NOW, ExistingWorkPolicy.KEEP, req)
         }

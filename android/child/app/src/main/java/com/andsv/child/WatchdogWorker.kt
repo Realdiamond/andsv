@@ -24,6 +24,9 @@ class WatchdogWorker(appContext: Context, params: WorkerParameters) :
 
     override suspend fun doWork(): Result {
         try {
+            // Accessibility/notification-listener watchdog: permission on
+            // but service not running -> rebind request + alert event.
+            ServiceWatchdog.check(applicationContext)
             if (Store(applicationContext).hasAnyPairedDestination) {
                 // startForegroundService on a running service just re-delivers onStartCommand, which
                 // re-asserts the foreground notice; on a killed service it brings monitoring back.

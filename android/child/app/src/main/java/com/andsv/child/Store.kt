@@ -597,6 +597,9 @@ class Store(
     var captureVoice: Boolean
         get() = prefs.getBoolean(KEY_CAP_VOICE, true)
         set(value) { prefs.edit().putBoolean(KEY_CAP_VOICE, value).apply() }
+    var captureVideo: Boolean
+        get() = prefs.getBoolean(KEY_CAP_VIDEO, true)
+        set(value) { prefs.edit().putBoolean(KEY_CAP_VIDEO, value).apply() }
     var captureCalls: Boolean
         get() = prefs.getBoolean(KEY_CAP_CALLS, true)
         set(value) { prefs.edit().putBoolean(KEY_CAP_CALLS, value).apply() }
@@ -610,15 +613,247 @@ class Store(
         get() = prefs.getInt(KEY_CAP_MAX_MB, 20)
         set(value) { prefs.edit().putInt(KEY_CAP_MAX_MB, value.coerceIn(1, 100)).apply() }
 
-    /** Adopt capture settings pushed from the parent (via /v1/rules). Missing fields keep current. */
-    fun applyCaptureSettings(json: org.json.JSONObject) {
-        if (json.has("mediaWifiOnly")) mediaWifiOnly = json.optBoolean("mediaWifiOnly", mediaWifiOnly)
-        if (json.has("capturePhotos")) capturePhotos = json.optBoolean("capturePhotos", capturePhotos)
-        if (json.has("captureVoice")) captureVoice = json.optBoolean("captureVoice", captureVoice)
-        if (json.has("captureCalls")) captureCalls = json.optBoolean("captureCalls", captureCalls)
-        if (json.has("captureDocuments")) captureDocuments = json.optBoolean("captureDocuments", captureDocuments)
-        if (json.has("limitMediaSize")) limitMediaSize = json.optBoolean("limitMediaSize", limitMediaSize)
-        if (json.has("maxMediaMb")) maxMediaMb = json.optInt("maxMediaMb", maxMediaMb)
+    /**
+     * The applied remote config (see RemoteConfig). Before any config has
+     * been pushed, it is seeded from the legacy flat capture-settings
+     * fields so a phone upgrading from an older build keeps the parent's
+     * existing media choices.
+     */
+    fun remoteConfig(): RemoteConfig {
+        RemoteConfig.fromPersisted(prefs.getString(KEY_REMOTE_CONFIG, null))?.let { return it }
+        return RemoteConfig(
+            media = RemoteConfig.Media(
+                capturePhotos = capturePhotos,
+                captureVoice = captureVoice,
+                captureVideo = captureVideo,
+                captureCalls = captureCalls,
+                captureDocuments = captureDocuments,
+                limitMediaSize = limitMediaSize,
+                maxMediaMb = maxMediaMb,
+                mediaWifiOnly = mediaWifiOnly,
+            ),
+        )
+    }
+
+    /** Applied config version, reported in the status payload as configVersion. */
+    val configVersion: Int get() = remoteConfig().version
+
+    /**
+     * Adopt capture settings pushed from the parent (via /v1/rules).
+     * Handles both the extended remote-config object and legacy flat media
+     * fields. A stale/malformed config is ignored whole and the last-good
+     * config keeps governing. Returns true when a config was applied.
+     * Config can never delete captured data or block queue drain (see
+     * RemoteConfig clamps).
+     */
+    fun applyCaptureSettings(json: org.json.JSONObject): Boolean {
+        val outcome = RemoteConfig.apply(remoteConfig(), json)
+        if (outcome !is RemoteConfig.ApplyOutcome.Applied) return false
+        val config = outcome.config
+        prefs.edit().putString(KEY_REMOTE_CONFIG, config.toJson().toString()).apply()
+        // Keep the legacy flat fields in sync for any reader that still
+        // consults them directly.
+        capturePhotos = config.media.capturePhotos
+        captureVoice = config.media.captureVoice
+        captureVideo = config.media.captureVideo
+        captureCalls = config.media.captureCalls
+        captureDocuments = config.media.captureDocuments
+        limitMediaSize = config.media.limitMediaSize
+        maxMediaMb = config.media.maxMediaMb
+        mediaWifiOnly = config.media.mediaWifiOnly
+        return true
+    }
+
+    // Last known location, for the status payload (status_now / heartbeat).
+    var lastLocationJson: String?
+        get() = prefs.getString(KEY_LAST_LOCATION, null)
+        set(value) { prefs.edit().putString(KEY_LAST_LOCATION, value).apply() }
+
+    // Accessibility / notification-listener watchdog episodes (see WatchdogLogic).
+    var accessibilityEpisode: WatchdogLogic.Episode
+        get() = WatchdogLogic.Episode(
+            prefs.getLong(KEY_A11Y_NOT_RUNNING_SINCE, 0L),
+            prefs.getBoolean(KEY_A11Y_ALERT_SENT, false),
+        )
+        set(value) {
+            prefs.edit()
+                .putLong(KEY_A11Y_NOT_RUNNING_SINCE, value.notRunningSinceMs)
+                .putBoolean(KEY_A11Y_ALERT_SENT, value.alertSent)
+                .apply()
+        }
+    var notificationEpisode: WatchdogLogic.Episode
+        get() = WatchdogLogic.Episode(
+            prefs.getLong(KEY_NOTIF_NOT_RUNNING_SINCE, 0L),
+            prefs.getBoolean(KEY_NOTIF_ALERT_SENT, false),
+        )
+        set(value) {
+            prefs.edit()
+                .putLong(KEY_NOTIF_NOT_RUNNING_SINCE, value.notRunningSinceMs)
+                .putBoolean(KEY_NOTIF_ALERT_SENT, value.alertSent)
+                .apply()
+        }
+
+    // OTA self-update prompt state: a dismissed version never prompts
+    // again; a snoozed prompt waits until the snooze expires.
+    var otaDismissedVersionCode: Int
+        get() = prefs.getInt(KEY_OTA_DISMISSED, 0)
+        set(value) { prefs.edit().putInt(KEY_OTA_DISMISSED, value).apply() }
+    var otaSnoozedUntilMs: Long
+        get() = prefs.getLong(KEY_OTA_SNOOZED_UNTIL, 0L)
+        set(value) { prefs.edit().putLong(KEY_OTA_SNOOZED_UNTIL, value).apply() }
+
+    // Whether the guided permission flow has been shown on first open.
+    var setupFlowSeen: Boolean
+        get() = prefs.getBoolean(KEY_SETUP_FLOW_SEEN, false)
+        set(value) { prefs.edit().putBoolean(KEY_SETUP_FLOW_SEEN, value).apply() }
+
+    // --- SMS / contacts / calendar / installed-apps capture state -------
+    // Kept in its own preferences file: the confirmed SMS id set alone can
+    // hold tens of thousands of entries after a backfill, and the main
+    // prefs file is read on hot paths. State advances only on server
+    // confirmation (see CaptureStateLogic / confirmCaptureUploads), never
+    // at queue time, so a lost queue copy is re-queued by the next
+    // reconcile instead of being skipped forever.
+    private val capturePrefs =
+        context.getSharedPreferences("andsv_capture", Context.MODE_PRIVATE)
+
+    /** True once the first-enable SMS history backfill has run. */
+    var smsBackfillDone: Boolean
+        get() = capturePrefs.getBoolean(KEY_SMS_BACKFILL_DONE, false)
+        set(value) { capturePrefs.edit().putBoolean(KEY_SMS_BACKFILL_DONE, value).apply() }
+
+    /** Newest SMS dateMs processed by a reconcile; 0 before the first. */
+    var smsWatermarkMs: Long
+        get() = capturePrefs.getLong(KEY_SMS_WATERMARK, 0L)
+        set(value) { capturePrefs.edit().putLong(KEY_SMS_WATERMARK, value).apply() }
+
+    /** When a capture section last synced successfully (epoch ms, 0 = never). */
+    fun lastCaptureSyncMs(section: String): Long =
+        capturePrefs.getLong(KEY_CAPTURE_SYNC_PREFIX + section, 0L)
+
+    fun setLastCaptureSyncMs(section: String, atMs: Long) {
+        capturePrefs.edit().putLong(KEY_CAPTURE_SYNC_PREFIX + section, atMs).apply()
+    }
+
+    /** Monotonic queue sequence for confirmation ordering (see CaptureStateLogic). */
+    fun nextCaptureSeq(): Long = synchronized(CAPTURE_LOCK) {
+        val next = capturePrefs.getLong(KEY_CAPTURE_SEQ, 0L) + 1
+        capturePrefs.edit().putLong(KEY_CAPTURE_SEQ, next).apply()
+        next
+    }
+
+    /**
+     * Server-confirmed state for a capture kind ("sms" / "contacts" /
+     * "calendar" / "apps"): stateKey -> encoded CaptureStateLogic.Confirmed.
+     * For SMS the stateKey is the clientId itself (the confirmed id set).
+     */
+    fun confirmedCaptureState(kind: String): Map<String, String> = synchronized(CAPTURE_LOCK) {
+        decodeStringMap(capturePrefs.getString(KEY_CAPTURE_CONFIRMED_PREFIX + kind, null))
+    }
+
+    /** Pending (queued, not yet server-confirmed) capture uploads: clientId -> encoded Pending. */
+    fun pendingCaptureState(): Map<String, String> = synchronized(CAPTURE_LOCK) {
+        decodeStringMap(capturePrefs.getString(KEY_CAPTURE_PENDING, null))
+    }
+
+    /** Record freshly queued capture events as pending confirmation. */
+    fun addPendingCapture(entries: Map<String, String>) {
+        if (entries.isEmpty()) return
+        synchronized(CAPTURE_LOCK) {
+            val pending = LinkedHashMap(
+                decodeStringMap(capturePrefs.getString(KEY_CAPTURE_PENDING, null)),
+            )
+            pending.putAll(entries)
+            capturePrefs.edit()
+                .putString(KEY_CAPTURE_PENDING, encodeStringMap(pending)).apply()
+        }
+    }
+
+    /**
+     * Drop confirmed entries without a removed marker (calendar instances
+     * that aged out of the capture window). Nothing is deleted from the
+     * server or the outbox; this only forgets local change-detection
+     * state for items outside the window.
+     */
+    fun pruneConfirmedCaptureState(kind: String, stateKeys: Collection<String>) {
+        if (stateKeys.isEmpty()) return
+        synchronized(CAPTURE_LOCK) {
+            val map = LinkedHashMap(
+                decodeStringMap(capturePrefs.getString(KEY_CAPTURE_CONFIRMED_PREFIX + kind, null)),
+            )
+            var changed = false
+            for (key in stateKeys) if (map.remove(key) != null) changed = true
+            if (changed) {
+                capturePrefs.edit()
+                    .putString(KEY_CAPTURE_CONFIRMED_PREFIX + kind, encodeStringMap(map))
+                    .apply()
+            }
+        }
+    }
+
+    /**
+     * The main server accepted these clientIds: advance confirmed capture
+     * state for any of them that were pending SMS/contacts/calendar/apps
+     * uploads. Called only for the primary destination (like
+     * confirmCallUploads): the confirmed state guards re-reading the
+     * phone providers for the main record, so mirror acceptance must not
+     * move it. Confirmed SMS ids are bounded to the most recent
+     * [MAX_CONFIRMED_SMS_IDS]; ids older than that fall outside the
+     * reconcile lookback anyway, and the server still dedups by clientId
+     * if one is ever re-queued.
+     */
+    fun confirmCaptureUploads(acceptedClientIds: Collection<String>) {
+        if (acceptedClientIds.none {
+                it.startsWith("sms-") || it.startsWith("contact-") ||
+                    it.startsWith("calendar-") || it.startsWith("apps-")
+            }
+        ) {
+            return
+        }
+        synchronized(CAPTURE_LOCK) {
+            val kinds = listOf("sms", "contacts", "calendar", "apps")
+            val confirmedByKind = kinds.associateWith { kind ->
+                decodeStringMap(capturePrefs.getString(KEY_CAPTURE_CONFIRMED_PREFIX + kind, null))
+            }
+            val pending = decodeStringMap(capturePrefs.getString(KEY_CAPTURE_PENDING, null))
+            val (newConfirmed, newPending) = CaptureStateLogic.applyConfirmations(
+                confirmedByKind, pending, acceptedClientIds,
+            )
+            val editor = capturePrefs.edit()
+                .putString(KEY_CAPTURE_PENDING, encodeStringMap(newPending))
+            for (kind in kinds) {
+                var map = newConfirmed[kind] ?: emptyMap()
+                if (kind == "sms" && map.size > MAX_CONFIRMED_SMS_IDS) {
+                    map = map.entries.toList().takeLast(MAX_CONFIRMED_SMS_IDS)
+                        .associate { it.key to it.value }
+                }
+                editor.putString(KEY_CAPTURE_CONFIRMED_PREFIX + kind, encodeStringMap(map))
+            }
+            editor.apply()
+        }
+    }
+
+    private fun encodeStringMap(map: Map<String, String>): String {
+        val obj = org.json.JSONObject()
+        for ((k, v) in map) obj.put(k, v)
+        return obj.toString()
+    }
+
+    private fun decodeStringMap(raw: String?): Map<String, String> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return try {
+            val obj = org.json.JSONObject(raw)
+            val out = LinkedHashMap<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val v = obj.optString(k)
+                if (v.isNotEmpty()) out[k] = v
+            }
+            out
+        } catch (_: Exception) {
+            emptyMap()
+        }
     }
 
     companion object {
@@ -686,10 +921,28 @@ class Store(
         private const val KEY_MEDIA_KEYS = "uploadedMediaKeys"
         private const val KEY_CAP_PHOTOS = "capturePhotos"
         private const val KEY_CAP_VOICE = "captureVoice"
+        private const val KEY_CAP_VIDEO = "captureVideo"
         private const val KEY_CAP_CALLS = "captureCalls"
         private const val KEY_CAP_DOCS = "captureDocuments"
         private const val KEY_CAP_LIMIT_SIZE = "limitMediaSize"
         private const val KEY_CAP_MAX_MB = "maxMediaMb"
+        private const val KEY_REMOTE_CONFIG = "remoteConfig"
+        private const val KEY_LAST_LOCATION = "lastLocation"
+        private const val KEY_A11Y_NOT_RUNNING_SINCE = "a11yNotRunningSince"
+        private const val KEY_A11Y_ALERT_SENT = "a11yAlertSent"
+        private const val KEY_NOTIF_NOT_RUNNING_SINCE = "notifNotRunningSince"
+        private const val KEY_NOTIF_ALERT_SENT = "notifAlertSent"
+        private const val KEY_OTA_DISMISSED = "otaDismissedVersionCode"
+        private const val KEY_OTA_SNOOZED_UNTIL = "otaSnoozedUntilMs"
+        private const val KEY_SETUP_FLOW_SEEN = "setupFlowSeen"
+        private const val KEY_SMS_BACKFILL_DONE = "smsBackfillDone"
+        private const val KEY_SMS_WATERMARK = "smsWatermarkMs"
+        private const val KEY_CAPTURE_SYNC_PREFIX = "captureSyncMs."
+        private const val KEY_CAPTURE_SEQ = "captureSeq"
+        private const val KEY_CAPTURE_CONFIRMED_PREFIX = "captureConfirmed."
+        private const val KEY_CAPTURE_PENDING = "capturePending"
+        private val CAPTURE_LOCK = Any()
+        private const val MAX_CONFIRMED_SMS_IDS = 60_000
 
         // The deployed API. Overridable on the pairing screen during testing.
         const val DEFAULT_BASE_URL = "https://andsv-api.homegoing.workers.dev"
