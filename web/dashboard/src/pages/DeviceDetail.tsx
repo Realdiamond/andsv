@@ -106,6 +106,8 @@ import {
   histKey,
   migrateHistKeys,
   retryPage,
+  loadAllPages,
+  LOAD_ALL_CALLS_CAP,
 } from "../lib/paging.ts";
 
 // The app picker value for "every app at once". Loading follows the picker:
@@ -822,6 +824,19 @@ export function DeviceDetail() {
   const [moreOpen, setMoreOpen] = useState(false);
   const [notifSearch, setNotifSearch] = useState("");
   const [callSearch, setCallSearch] = useState("");
+  // "Load all calls" header icon: pages every call in the current day filter,
+  // 3,000 per batch, until the server runs out (search then covers all of
+  // them, since search filters the loaded list). Cursor/done are kept in a
+  // ref so a cap/stop tap carries on older; they never touch chat cursors.
+  const [loadingAllCalls, setLoadingAllCalls] = useState(false);
+  const [loadAllCallsProgress, setLoadAllCallsProgress] = useState<string | null>(null);
+  const [loadAllCallsNote, setLoadAllCallsNote] = useState<string | null>(null);
+  const loadAllCallsCancelRef = useRef(false);
+  const callsCursorRef = useRef<{
+    cursor: { before: string | null; beforeId: string | null };
+    exhaustedAll: boolean;
+    doneSinceMs: number | null;
+  }>({ cursor: { before: null, beforeId: null }, exhaustedAll: false, doneSinceMs: null });
   // Day filter shared by Chats / Alerts / Calls: "all" or a toDateString() value. It is a
   // from-this-day-onwards range. Defaults to "all" so you land on everything — and because "today"
   // is only an option when something was captured today, which would otherwise leave the control
@@ -1712,6 +1727,59 @@ export function DeviceDetail() {
   // pulls messages from this day onwards, so "Since yesterday" loads yesterday-till-now
   // and stops there, "Since Nov 11" loads Nov 11-till-now, and "All days" loads everything.
   const filterSinceMs = effectiveDay === "all" ? null : startOfDayMs(effectiveDay);
+
+  const loadAllCalls = useCallback(async () => {
+    if (loadingAllCalls) return;
+    const sinceMs = filterSinceMs;
+    const state = callsCursorRef.current;
+    if (state.exhaustedAll || (sinceMs !== null && state.doneSinceMs !== null && state.doneSinceMs <= sinceMs)) {
+      setLoadAllCallsNote("All calls for this filter are already loaded — this is the end of the list.");
+      return;
+    }
+    loadAllCallsCancelRef.current = false;
+    setLoadingAllCalls(true);
+    setLoadAllCallsNote(null);
+    setLoadAllCallsProgress("Loading all calls…");
+    try {
+      const r = await loadAllPages<EventEnvelope<CallPayload>>(
+        (cursor) =>
+          api.getEvents(id, "call", HISTORY_PAGE_SIZE, {
+            before: cursor.before,
+            beforeId: cursor.beforeId,
+          }) as Promise<{ events: EventEnvelope<CallPayload>[]; nextBefore: string | null; nextBeforeId: string | null }>,
+        {
+          startCursor: state.cursor,
+          sinceMs,
+          shouldStop: () => loadAllCallsCancelRef.current,
+          onBatch: (kept, progress) => {
+            if (kept.length) {
+              setCalls((prev) =>
+                mergeEvents(prev, kept, LOAD_ALL_STATE_CAP),
+              );
+            }
+            setLoadAllCallsProgress(
+              `Loading all calls… ${progress.total.toLocaleString()} loaded — ${progress.pages} ${progress.pages === 1 ? "batch" : "batches"} of up to ${HISTORY_PAGE_SIZE.toLocaleString()}.`,
+            );
+          },
+        },
+      );
+      state.cursor = r.cursor;
+      if (r.exhausted && sinceMs === null) state.exhaustedAll = true;
+      if (r.exhausted && sinceMs !== null) state.doneSinceMs = sinceMs;
+      setLoadAllCallsNote(
+        r.stopped
+          ? `Stopped — loaded ${r.total.toLocaleString()} calls so far. Tap the load-all icon again to carry on.`
+          : r.hitCap
+            ? `Loaded ${r.total.toLocaleString()} calls and stopped at the safety limit for one tap (about ${LOAD_ALL_CALLS_CAP.toLocaleString()} calls). Tap the load-all icon again to carry on older.`
+            : `Loaded ${r.total.toLocaleString()} calls — all calls for this filter are loaded.`,
+      );
+    } catch {
+      setLoadAllCallsNote("Could not finish loading calls — check your connection and tap the load-all icon to carry on. What did load is kept.");
+    } finally {
+      setLoadingAllCalls(false);
+      setLoadAllCallsProgress(null);
+    }
+  }, [id, filterSinceMs, loadingAllCalls]);
   // Oldest message loaded so far per source (state is newest-first, so the last row is oldest).
   const oldestLoadedMs: Record<MsgSource, number | null> = {
     chat: chatMsgs.length ? new Date(chatMsgs[chatMsgs.length - 1].capturedAt).getTime() : null,
@@ -2842,8 +2910,41 @@ export function DeviceDetail() {
               <div className="panel-head">
                 <Phone size={18} />
                 <h2>Calls</h2>
+                <button
+                  type="button"
+                  className="icon-btn load-all-calls-btn"
+                  onClick={loadAllCalls}
+                  disabled={loadingAllCalls}
+                  aria-label="Load all calls"
+                  title="Load all calls for this filter (3,000 per batch)"
+                >
+                  <ChevronsDown size={18} />
+                </button>
                 {calls.length > 0 && <span className="panel-head-meta">{pluralize(calls.length, "call")}</span>}
               </div>
+              {loadingAllCalls && (
+                <div className="load-all-calls-bar">
+                  {loadAllCallsProgress && (
+                    <p className="muted load-more-note" role="status">
+                      {loadAllCallsProgress}
+                    </p>
+                  )}
+                  <button
+                    type="button"
+                    className="load-older load-all-stop"
+                    onClick={() => {
+                      loadAllCallsCancelRef.current = true;
+                    }}
+                  >
+                    Stop loading
+                  </button>
+                </div>
+              )}
+              {!loadingAllCalls && loadAllCallsNote && (
+                <p className="muted load-more-note" role="status">
+                  {loadAllCallsNote}
+                </p>
+              )}
               {calls.length === 0 ? (
                 <p className="panel-empty">No calls captured yet.</p>
               ) : (

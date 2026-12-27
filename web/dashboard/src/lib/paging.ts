@@ -78,3 +78,82 @@ export async function retryPage<T>(fetchPage: () => Promise<T>, opts: RetryOptio
   }
   throw lastError;
 }
+
+// "Load all calls" (Calls tab header icon): one tap pages through every call
+// in the current day filter, batch after batch. Cap matches the messages
+// load-everything cap (34 x 3,000); the cursor is kept, so tapping again
+// after the cap carries on older instead of restarting.
+export const LOAD_ALL_CALLS_PAGES = LOAD_ALL_MSG_PAGES;
+export const LOAD_ALL_CALLS_CAP = LOAD_ALL_CALLS_PAGES * HISTORY_PAGE_SIZE;
+
+export interface PageResult<E> {
+  events: E[];
+  nextBefore: string | null;
+  nextBeforeId: string | null;
+}
+
+export interface LoadAllResult {
+  pages: number;
+  total: number;
+  exhausted: boolean;
+  stopped: boolean;
+  hitCap: boolean;
+  cursor: { before: string | null; beforeId: string | null };
+}
+
+/** Page newest-first until the server runs out, a short/empty page ends the
+ *  list, the oldest item predates `sinceMs` (day filter), Stop is tapped, or
+ *  the page cap hits. Each page retries transient failures like the other
+ *  loaders. `onBatch` receives each page's in-range items as they land, so
+ *  progress shows and Stop keeps what already loaded. */
+export async function loadAllPages<E extends { capturedAt: string }>(
+  fetchPage: (cursor: { before: string | null; beforeId: string | null }) => Promise<PageResult<E>>,
+  opts: {
+    startCursor?: { before: string | null; beforeId: string | null };
+    sinceMs?: number | null;
+    maxPages?: number;
+    pageSize?: number;
+    shouldStop?: () => boolean;
+    sleep?: (ms: number) => Promise<void>;
+    onBatch?: (kept: E[], progress: { pages: number; total: number }) => void;
+  } = {},
+): Promise<LoadAllResult> {
+  const maxPages = opts.maxPages ?? LOAD_ALL_CALLS_PAGES;
+  const pageSize = opts.pageSize ?? HISTORY_PAGE_SIZE;
+  const sinceMs = opts.sinceMs ?? null;
+  let cursor = opts.startCursor ?? { before: null, beforeId: null };
+  let pages = 0;
+  let total = 0;
+  let exhausted = false;
+  while (pages < maxPages) {
+    if (opts.shouldStop?.()) break;
+    const r = await retryPage(() => fetchPage(cursor), {
+      shouldStop: opts.shouldStop,
+      sleep: opts.sleep,
+    });
+    pages += 1;
+    const kept =
+      sinceMs === null ? r.events : r.events.filter((e) => new Date(e.capturedAt).getTime() >= sinceMs);
+    total += kept.length;
+    opts.onBatch?.(kept, { pages, total });
+    const oldest = r.events[r.events.length - 1];
+    if (!r.nextBefore || r.events.length < pageSize) {
+      exhausted = true;
+      cursor = { before: null, beforeId: null };
+      break;
+    }
+    cursor = { before: r.nextBefore, beforeId: r.nextBeforeId };
+    if (sinceMs !== null && oldest && new Date(oldest.capturedAt).getTime() < sinceMs) {
+      exhausted = true;
+      break;
+    }
+  }
+  return {
+    pages,
+    total,
+    exhausted,
+    stopped: !!opts.shouldStop?.() && !exhausted,
+    hitCap: !exhausted && pages >= maxPages,
+    cursor,
+  };
+}
