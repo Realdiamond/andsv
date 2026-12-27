@@ -1729,3 +1729,23 @@ test("flat media fields win over stale nested media in an update (capture panel 
   const rules = await req("/v1/rules", { token: deviceToken });
   assert.equal((await json(rules)).captureSettings.media.maxMediaMb, 100);
 });
+
+test("batch: long hash clientIds accepted; one invalid event does not poison the batch", async () => {
+  const { deviceToken } = await setup();
+  const hash = "a".repeat(64);
+  const res = await req("/v1/events/batch", {
+    method: "POST", token: deviceToken,
+    body: { events: [
+      { kind: "calendar", source: "calendar", capturedAt: new Date().toISOString(),
+        clientId: `calendar-12345-1767000000000-${hash}`, payload: { title: "x" } },
+      { kind: "message", source: "sms", capturedAt: new Date().toISOString(),
+        clientId: "sms-1-1767000000000", payload: { body: "hi" } },
+      { kind: "message", capturedAt: new Date().toISOString(),
+        clientId: "x".repeat(201), payload: { body: "too long id" } },
+    ] },
+  });
+  assert.equal(res.status, 201);
+  const body = await json(res);
+  assert.equal(body.accepted, 2);
+  assert.equal(body.rejected.length, 1);
+});

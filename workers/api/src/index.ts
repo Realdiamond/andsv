@@ -2158,7 +2158,26 @@ app.post("/v1/events/batch", async (c) => {
   const acceptedClientIds: string[] = [];
   let stored = 0;
   const fixes: { lat: number; lon: number; capturedAt: string }[] = [];
-  const events = (list as Record<string, unknown>[]).map((raw) =>
+  // Per-event validation, mirroring services/api: one invalid event must
+  // never poison-pill the batch. clientId up to 200 chars (child ids embed
+  // hashes: calendar-<id>-<beginMs>-<64hex> exceeds 80). Invalid events are
+  // returned in `rejected`; valid ones are accepted.
+  const rejected: { index: number; clientId: string | null; error: string }[] = [];
+  const validRaw: Record<string, unknown>[] = [];
+  (list as Record<string, unknown>[]).forEach((raw, index) => {
+    const cid = typeof raw?.clientId === "string" ? raw.clientId : null;
+    const bad =
+      !raw || typeof raw !== "object" ? "event: not an object"
+      : cid !== null && (cid.length < 1 || cid.length > 200) ? "clientId: length must be 1..200"
+      : typeof raw.source === "string" && raw.source.length > 200 ? "source: too long"
+      : null;
+    if (bad) rejected.push({ index, clientId: cid ? cid.slice(0, 200) : null, error: bad });
+    else validRaw.push(raw);
+  });
+  if (validRaw.length === 0) {
+    return c.json({ error: "invalid_body", accepted: 0, acceptedClientIds: [], rejected }, 400);
+  }
+  const events = validRaw.map((raw) =>
     normalizeEvent(
       {
         kind: String(raw?.kind ?? ""),
@@ -2222,7 +2241,7 @@ app.post("/v1/events/batch", async (c) => {
   fixes.sort((a, b) => (a.capturedAt < b.capturedAt ? -1 : 1));
   for (const f of fixes) await evaluateGeofences(c.env, device.id, f.lat, f.lon, f.capturedAt, now);
   await c.env.DB.prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?").bind(now, device.id).run();
-  return c.json({ accepted: ids.length, stored, ids, acceptedClientIds }, 201);
+  return c.json({ accepted: ids.length, stored, ids, acceptedClientIds, rejected }, 201);
 });
 
 // --- R2 hold: list + import -------------------------------------------------

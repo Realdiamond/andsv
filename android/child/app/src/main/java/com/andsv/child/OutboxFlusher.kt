@@ -43,6 +43,27 @@ object OutboxFlusher {
             val batchSize = store.remoteConfig().uploadBatchSize
             val rows = outbox.peek(batchSize)
             if (rows.isEmpty()) return true
+            val outcome = sendRows(context, store, api, outbox, destination, label, token, rows)
+            when (outcome) {
+                SendOutcome.DRAINED_BATCH -> if (rows.size < batchSize) return true
+                SendOutcome.STOP -> return false
+            }
+        }
+        return false
+    }
+
+    private enum class SendOutcome { DRAINED_BATCH, STOP }
+
+    /**
+     * Send one batch, splitting on 400 invalid_body so one poison event
+     * cannot block the queue; a single permanently-rejected event is
+     * quarantined on the phone (retained + counted), never deleted.
+     */
+    private suspend fun sendRows(
+        context: Context, store: Store, api: Api, outbox: Outbox,
+        destination: Destination, label: String, token: String,
+        rows: List<Outbox.Row>,
+    ): SendOutcome {
             val events = JSONArray()
             for (r in rows) {
                 val payload = try {
@@ -71,12 +92,32 @@ object OutboxFlusher {
                     store.confirmCallUploads(accepted)
                     store.confirmCaptureUploads(accepted)
                 }
-                if (done.size < rows.size) {
-                    Diag.log(context, label, "server accepted ${done.size}/${rows.size} event(s); rest kept queued", destination.id)
-                    return false
+                // Permanently rejected (validation) rows: quarantine, retained.
+                val rejectedRows = rows.filter { it.clientId in result.rejectedClientIds }
+                if (rejectedRows.isNotEmpty()) {
+                    outbox.quarantine(rejectedRows, "server rejected: invalid event")
+                    Diag.log(context, label, "quarantined ${rejectedRows.size} rejected event(s) on phone; queue continues", destination.id)
                 }
-                if (rows.size < batchSize) return true
+                if (done.size + rejectedRows.size < rows.size) {
+                    Diag.log(context, label, "server accepted ${done.size}/${rows.size} event(s); rest kept queued", destination.id)
+                    return SendOutcome.STOP
+                }
+                return SendOutcome.DRAINED_BATCH
             } else {
+                when (BatchPoisonLogic.actionFor(result.code, result.error, rows.size)) {
+                    BatchPoisonLogic.Action.SPLIT -> {
+                        val (firstSize, _) = BatchPoisonLogic.splitSizes(rows.size)
+                        val first = sendRows(context, store, api, outbox, destination, label, token, rows.take(firstSize))
+                        if (first == SendOutcome.STOP) return SendOutcome.STOP
+                        return sendRows(context, store, api, outbox, destination, label, token, rows.drop(firstSize))
+                    }
+                    BatchPoisonLogic.Action.QUARANTINE -> {
+                        outbox.quarantine(rows, "server 400 invalid_body")
+                        Diag.log(context, label, "quarantined 1 rejected event (${rows[0].kind}) on phone; queue continues", destination.id)
+                        return SendOutcome.DRAINED_BATCH
+                    }
+                    else -> Unit
+                }
                 if (result.error == "invalid_device_token" &&
                     store.destinations().any { it.id != destination.id && it.isPaired }
                 ) {
@@ -91,7 +132,7 @@ object OutboxFlusher {
                         "device token rejected by ${destination.name}; will re-enroll, ${outbox.count()} event(s) kept queued",
                         destination.id,
                     )
-                    return false
+                    return SendOutcome.STOP
                 }
                 val why = when (result.error) {
                     "invalid_device_token" -> "device token rejected; re-pairing needed"
@@ -99,9 +140,7 @@ object OutboxFlusher {
                     else -> "code ${result.code}${result.error?.let { " $it" } ?: ""}"
                 }
                 Diag.log(context, label, "upload failed ($why); ${outbox.count()} event(s) still queued", destination.id)
-                return false
+                return SendOutcome.STOP
             }
-        }
-        return false
     }
 }

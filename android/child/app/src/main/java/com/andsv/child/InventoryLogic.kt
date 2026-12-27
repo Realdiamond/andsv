@@ -102,14 +102,15 @@ object ContactsLogic {
                 canonicalPhones.joinToString(","),
                 canonicalEmails.joinToString(","),
             )
-        val clientId: String get() = "contact-$contactId-$hash"
+        // 32 hex chars of hash: full 64 made clientIds exceed server limits.
+        val clientId: String get() = "contact-$contactId-${hash.take(32)}"
     }
 
     fun canonical(values: List<String>): List<String> =
         values.map { it.trim() }.filter { it.isNotEmpty() }.distinct().sorted()
 
     fun removedClientId(contactId: Long, lastHash: String): String =
-        "contact-$contactId-removed-$lastHash"
+        "contact-$contactId-removed-${lastHash.take(32)}"
 
     data class Diff(
         /** New or changed contacts to upload (removed=false). */
@@ -158,11 +159,11 @@ object CalendarLogic {
                 title, description, location,
                 beginMs.toString(), endMs.toString(), allDay.toString(),
             )
-        val clientId: String get() = "calendar-$eventId-$beginMs-$hash"
+        val clientId: String get() = "calendar-$eventId-$beginMs-${hash.take(32)}"
     }
 
     fun removedClientId(key: String, lastHash: String): String =
-        "calendar-${key.replace(':', '-')}-removed-$lastHash"
+        "calendar-${key.replace(':', '-')}-removed-${lastHash.take(32)}"
 
     /** Begin time encoded in a persisted [Instance.key], or null. */
     fun beginMsOfKey(key: String): Long? = key.substringAfter(':', "").toLongOrNull()
@@ -227,7 +228,7 @@ object InstalledAppsLogic {
         },
     )
 
-    fun clientId(hash: String): String = "apps-$hash"
+    fun clientId(hash: String): String = "apps-${hash.take(32)}"
 
     /** Upload a snapshot only when the inventory actually changed. */
     fun shouldUpload(currentHash: String, confirmedHash: String?): Boolean =

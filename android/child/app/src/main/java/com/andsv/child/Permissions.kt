@@ -314,6 +314,10 @@ object Permissions {
             Store(ctx).destinations().firstOrNull { it.id == Store.AWS_DESTINATION_ID }
                 ?.let { Outbox.getFor(ctx, it).count() } ?: 0,
         )
+        .put(
+            "quarantinedCount",
+            Store(ctx).destinations().sumOf { runCatching { Outbox.getFor(ctx, it).quarantinedCount() }.getOrDefault(0) },
+        )
         .put("serverListVersion", Store(ctx).serverList().version)
         // Signed pipeline visibility: every destination, paired state and queue size.
         .put(

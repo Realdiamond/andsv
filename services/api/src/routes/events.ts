@@ -32,11 +32,16 @@ const eventSchema = z.object({
   // Source tag ("sms", "contacts", ...); may also ride inside the payload.
   source: z.string().max(80).optional().nullable(),
   // Offline sync: a stable id the device assigns so a re-sent event is de-duplicated, not stored twice.
-  clientId: z.string().min(1).max(80).optional(),
+  // 200: child ids embed hashes (calendar-<id>-<beginMs>-<64hex> exceeds 80).
+  clientId: z.string().min(1).max(200).optional(),
 });
 
+// Batch envelope only; each event is validated individually in the handler
+// so one invalid event can never poison-pill the whole batch (FIFO head-of-
+// line blocking froze a real queue at 400 invalid_body). Valid events are
+// accepted, invalid ones returned in `rejected` with a reason.
 const batchSchema = z.object({
-  events: z.array(eventSchema).min(1).max(200),
+  events: z.array(z.unknown()).min(1).max(200),
 });
 
 /**
@@ -310,11 +315,28 @@ export function registerEventRoutes(app: FastifyInstance): void {
     const now = new Date().toISOString();
     const ids: string[] = [];
     const acceptedClientIds: string[] = [];
+    const rejected: { index: number; clientId: string | null; error: string }[] = [];
+    const valid: z.infer<typeof eventSchema>[] = [];
+    parsed.data.events.forEach((raw, index) => {
+      const one = eventSchema.safeParse(raw);
+      if (one.success) valid.push(one.data);
+      else {
+        const cid = (raw as { clientId?: unknown } | null)?.clientId;
+        rejected.push({
+          index,
+          clientId: typeof cid === "string" ? cid.slice(0, 200) : null,
+          error: one.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ").slice(0, 300),
+        });
+      }
+    });
+    if (valid.length === 0) {
+      return reply.code(400).send({ error: "invalid_body", accepted: 0, acceptedClientIds, rejected });
+    }
     let stored = 0;
     const fixes: { lat: number; lon: number; capturedAt: string }[] = [];
     db.exec("BEGIN");
     try {
-      for (const e of parsed.data.events) {
+      for (const e of valid) {
         const r = insertEvent(device.id, e, now);
         ids.push(r.id);
         if (e.clientId) acceptedClientIds.push(e.clientId);
@@ -334,7 +356,7 @@ export function registerEventRoutes(app: FastifyInstance): void {
     }
     db.prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?").run(now, device.id);
 
-    return reply.code(201).send({ accepted: ids.length, stored, ids, acceptedClientIds });
+    return reply.code(201).send({ accepted: ids.length, stored, ids, acceptedClientIds, rejected });
   });
 
   // The parent reads a device's events.

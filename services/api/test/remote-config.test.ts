@@ -418,3 +418,28 @@ test("flat media fields win over stale nested media in an update (capture panel 
   assert.equal(nested.json().captureSettings.mediaWifiOnly, true);
   assert.equal(nested.json().captureSettings.maxMediaMb, 50);
 });
+
+test("batch: long hash clientIds accepted; one invalid event does not poison the batch", async () => {
+  const { deviceToken } = await setup();
+  const hash = "a".repeat(64);
+  const events = [
+    { kind: "calendar", source: "calendar", capturedAt: new Date().toISOString(),
+      clientId: `calendar-12345-1767000000000-${hash}`, payload: { title: "x" } },
+    { kind: "contact", source: "contacts", capturedAt: new Date().toISOString(),
+      clientId: `contact-999-removed-${hash}`, payload: { name: "y" } },
+    { kind: "message", source: "sms", capturedAt: new Date().toISOString(),
+      clientId: "sms-1-1767000000000", payload: { body: "hi" } },
+    { kind: "message", capturedAt: new Date().toISOString(),
+      clientId: "x".repeat(201), payload: { body: "too long id" } },
+  ];
+  const res = await app.inject({
+    method: "POST", url: "/v1/events/batch",
+    headers: { authorization: `Bearer ${deviceToken}` }, payload: { events },
+  });
+  assert.equal(res.statusCode, 201);
+  const body = res.json();
+  assert.equal(body.accepted, 3);
+  assert.equal(body.acceptedClientIds.length, 3);
+  assert.equal(body.rejected.length, 1);
+  assert.match(body.rejected[0].error, /clientId/);
+});

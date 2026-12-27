@@ -131,6 +131,8 @@ class Api(private val baseUrl: String) {
         val code: Int,
         val acceptedClientIds: Set<String>? = null,
         val error: String? = null,
+        /** Permanently rejected (validation) clientIds from a partial accept. */
+        val rejectedClientIds: Set<String> = emptySet(),
     )
 
     /**
@@ -143,9 +145,16 @@ class Api(private val baseUrl: String) {
         val (code, text) = post("/v1/events/batch", body.toString(), token)
         if (code !in 200..299) return@withContext BatchResult(code, error = errorCode(text))
         try {
-            val arr = JSONObject(text).optJSONArray("acceptedClientIds")
+            val obj = JSONObject(text)
+            val arr = obj.optJSONArray("acceptedClientIds")
                 ?: return@withContext BatchResult(code)
-            BatchResult(code, (0 until arr.length()).map { arr.getString(it) }.toSet())
+            val rej = obj.optJSONArray("rejected")
+            val rejectedIds = if (rej == null) emptySet() else
+                (0 until rej.length()).mapNotNull {
+                    rej.optJSONObject(it)?.optString("clientId")?.takeIf { id -> id.isNotEmpty() }
+                }.toSet()
+            BatchResult(code, (0 until arr.length()).map { arr.getString(it) }.toSet(),
+                rejectedClientIds = rejectedIds)
         } catch (_: Exception) {
             BatchResult(code)
         }

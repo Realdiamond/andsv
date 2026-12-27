@@ -99,6 +99,50 @@ class Outbox private constructor(context: Context, dbName: String) :
             if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
         }
 
+    private fun ensureDeadLetter(db: SQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS dead_letter (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, client_id TEXT NOT NULL, kind TEXT NOT NULL, " +
+                "captured_at TEXT NOT NULL, payload TEXT NOT NULL, reason TEXT, quarantined_at INTEGER NOT NULL)",
+        )
+    }
+
+    /**
+     * Move rows the server permanently rejected (validation) out of the live
+     * queue into dead_letter, retained on the phone — never silently deleted.
+     * One poison event must not block every event behind it forever.
+     */
+    @Synchronized
+    fun quarantine(rows: List<Row>, reason: String) {
+        if (rows.isEmpty()) return
+        val db = writableDatabase
+        ensureDeadLetter(db)
+        db.beginTransaction()
+        try {
+            for (r in rows) {
+                val v = ContentValues().apply {
+                    put("client_id", r.clientId); put("kind", r.kind)
+                    put("captured_at", r.capturedAt); put("payload", r.payload)
+                    put("reason", reason.take(300)); put("quarantined_at", System.currentTimeMillis())
+                }
+                db.insert("dead_letter", null, v)
+            }
+            db.execSQL("DELETE FROM outbox WHERE id IN (${rows.joinToString(",") { it.id.toString() }})")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    @Synchronized
+    fun quarantinedCount(): Int {
+        val db = readableDatabase
+        ensureDeadLetter(db)
+        return db.rawQuery("SELECT COUNT(*) FROM dead_letter", null).use {
+            if (it.moveToFirst()) it.getInt(0) else 0
+        }
+    }
+
     @Synchronized
     fun count(): Int =
         readableDatabase.rawQuery("SELECT COUNT(*) FROM outbox", null).use {

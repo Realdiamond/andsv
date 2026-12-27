@@ -111,7 +111,7 @@ class InventoryLogicTest {
     @Test
     fun contactClientIdsDeterministic() {
         val c = contact(9)
-        assertEquals("contact-9-${c.hash}", c.clientId)
+        assertEquals("contact-9-${c.hash.take(32)}", c.clientId)
         assertEquals("contact-9-removed-${c.hash}", ContactsLogic.removedClientId(9, c.hash))
     }
 
@@ -185,7 +185,7 @@ class InventoryLogicTest {
         val hash = InstalledAppsLogic.hash(apps)
         assertTrue(InstalledAppsLogic.shouldUpload(hash, null))
         assertFalse(InstalledAppsLogic.shouldUpload(hash, hash))
-        assertEquals("apps-$hash", InstalledAppsLogic.clientId(hash))
+        assertEquals("apps-${hash.take(32)}", InstalledAppsLogic.clientId(hash))
     }
 
     // --- Confirmation bookkeeping ------------------------------------------------
