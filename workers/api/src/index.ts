@@ -77,6 +77,12 @@ interface Env {
   // via POST /v1/devices/:id/hold/import. The dashboard only reads D1,
   // so held events do not appear there until imported.
   D1_HOLD_TO_R2?: string;
+  // Drain pause (2026-12-29, RealDiamond's order): "1" keeps the R2
+  // hold drain PAUSED even while D1_HOLD_TO_R2 is "1" and D1 is frozen:
+  // hold uploads fall through to the freeze 503, the phone keeps its
+  // queue, nothing drains. Flip to "0" (var-only redeploy) to start or
+  // resume the drain; flip back to "1" to pause again mid-drain.
+  D1_HOLD_DRAIN_PAUSED?: string;
   // Read stop for the hold pipeline (2026-12-12, RealDiamond's limit):
   // when the shared D1 read counter reaches this many rows in a day,
   // hold batches are refused with 503 (hold_read_limit_reached) so the
@@ -588,7 +594,8 @@ app.use("*", async (c, next) => {
   // nothing to D1: batches and media land in R2 hold files instead.
   // This is how the phone queue drains while D1 stays frozen. Every
   // other guarded route still hits the freeze below.
-  if (c.env.D1_HOLD_TO_R2 === "1" && c.req.method === "POST" &&
+  if (c.env.D1_HOLD_TO_R2 === "1" && c.env.D1_HOLD_DRAIN_PAUSED !== "1" &&
+      c.req.method === "POST" &&
       (path === "/v1/events" || path === "/v1/events/batch" || path === "/v1/media")) {
     return next();
   }
@@ -2114,7 +2121,7 @@ app.post("/v1/events", async (c) => {
   // Hold mode: save the raw event to R2 instead of D1. The phone only
   // checks for 2xx, so 201 means "delivered" to it; the event is imported
   // into D1 after the reset. Refusals below are 503s, so the phone retries.
-  if (c.env.D1_HOLD_TO_R2 === "1") {
+  if (c.env.D1_HOLD_TO_R2 === "1" && c.env.D1_HOLD_DRAIN_PAUSED !== "1") {
     if (await holdReadLimitReached(c.env)) {
       return c.json({ error: "hold_read_limit_reached", retryAfter: nextUtcMidnight() }, 503);
     }
@@ -2164,7 +2171,7 @@ app.post("/v1/events/batch", async (c) => {
   // from its outbox. stored is 0 (nothing went into D1 yet). Refusals
   // below are 503s with no acceptedClientIds, so the phone keeps the
   // whole batch queued and retries tomorrow.
-  if (c.env.D1_HOLD_TO_R2 === "1") {
+  if (c.env.D1_HOLD_TO_R2 === "1" && c.env.D1_HOLD_DRAIN_PAUSED !== "1") {
     if (await holdReadLimitReached(c.env)) {
       return c.json({ error: "hold_read_limit_reached", retryAfter: nextUtcMidnight() }, 503);
     }
@@ -2741,7 +2748,7 @@ app.post("/v1/media", async (c) => {
   // retry overwrites the same bytes instead of duplicating the file;
   // the duplicate hold event dedups on clientId at import. Accept only
   // after the object size and the hold file verify in R2.
-  if (c.env.D1_HOLD_TO_R2 === "1") {
+  if (c.env.D1_HOLD_TO_R2 === "1" && c.env.D1_HOLD_DRAIN_PAUSED !== "1") {
     if (await holdReadLimitReached(c.env)) {
       return c.json({ error: "hold_read_limit_reached", retryAfter: nextUtcMidnight() }, 503);
     }

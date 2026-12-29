@@ -1827,8 +1827,21 @@ test("R2 hold while D1 frozen: batch and media drain to R2, other D1 routes stil
     const countEvents = async () =>
       (await db.prepare("SELECT COUNT(*) c FROM events WHERE device_id = ?").bind(deviceId).first()).c;
 
-    // Freeze + hold: batch accepted into R2, nothing written to D1.
-    await setOpts({ ...bindings, D1_TRAFFIC_BLOCKED: "1", D1_HOLD_TO_R2: "1", D1_HOLD_READ_STOP: "4500000" });
+    // Freeze + hold + drain PAUSED (2026-12-29): uploads refused with
+    // the freeze 503, phone keeps its queue, nothing drains.
+    await setOpts({ ...bindings, D1_TRAFFIC_BLOCKED: "1", D1_HOLD_TO_R2: "1", D1_HOLD_DRAIN_PAUSED: "1", D1_HOLD_READ_STOP: "4500000" });
+    db = await mf2.getD1Database("DB");
+    bucket = await mf2.getR2Bucket("MEDIA");
+    const pausedBatch = { events: [{ clientId: "paused1", kind: "message", capturedAt: "2026-12-28T09:00:00.000Z", payload: { text: "not yet" } }] };
+    const paused = await r2("/v1/events/batch", { method: "POST", token: deviceToken, body: pausedBatch });
+    assert.equal(paused.status, 503);
+    assert.equal((await json(paused)).error, "d1_traffic_blocked");
+    const pausedMedia = await r2("/v1/media", { method: "POST", token: deviceToken, headers: { "content-type": "video/mp4", "content-length": "5", "x-client-id": "paused-media" }, raw: new Uint8Array([1, 2, 3, 4, 5]) });
+    assert.equal(pausedMedia.status, 503);
+    assert.equal(await countEvents(), 0);
+    assert.equal((await bucket.list({ prefix: `hold/${deviceId}/` })).objects.length, 0);
+    // Freeze + hold, drain resumed: batch accepted into R2, no D1 write.
+    await setOpts({ ...bindings, D1_TRAFFIC_BLOCKED: "1", D1_HOLD_TO_R2: "1", D1_HOLD_DRAIN_PAUSED: "0", D1_HOLD_READ_STOP: "4500000" });
     db = await mf2.getD1Database("DB");
     bucket = await mf2.getR2Bucket("MEDIA");
     const batchBody = { events: [

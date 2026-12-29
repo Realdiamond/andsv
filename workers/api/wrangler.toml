@@ -44,6 +44,8 @@ D1_TRAFFIC_BLOCKED = "1"
 # exactly as before (100 events per batch, no new APK); held files are
 # imported into D1 after the 01:00 UTC reset.
 D1_HOLD_TO_R2 = "1"
+# Drain pause (2026-12-29): "1" = hold drain paused until RealDiamond says start.
+D1_HOLD_DRAIN_PAUSED = "1"
 # Read stop for the hold pipeline (2026-12-12, RealDiamond's limit): stop
 # accepting hold batches when D1 reads reach this many rows in a day,
 # leaving 500,000 of the 5,000,000 account-wide allowance for his other
