@@ -85,6 +85,11 @@ export async function retryPage<T>(fetchPage: () => Promise<T>, opts: RetryOptio
 // after the cap carries on older instead of restarting.
 export const LOAD_ALL_CALLS_PAGES = LOAD_ALL_MSG_PAGES;
 export const LOAD_ALL_CALLS_CAP = LOAD_ALL_CALLS_PAGES * HISTORY_PAGE_SIZE;
+// "Load all media" (Media tab): same 34 x 3,000 cap per tap as calls. Only
+// event metadata pages in; media files themselves stay lazy (photo tiles
+// fetch when scrolled near, video/voice/docs on tap).
+export const LOAD_ALL_MEDIA_PAGES = LOAD_ALL_MSG_PAGES;
+export const LOAD_ALL_MEDIA_CAP = LOAD_ALL_MEDIA_PAGES * HISTORY_PAGE_SIZE;
 
 export interface PageResult<E> {
   events: E[];

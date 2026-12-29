@@ -1934,6 +1934,8 @@ select:focus {
 }
 
 /* Media sub-tabs (Photos / Voice notes / Call recordings). */
+.media-paging { margin-bottom: 1rem; }
+.media-paging-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.5rem; }
 .media-subtabs {
   display: flex;
   flex-wrap: wrap;

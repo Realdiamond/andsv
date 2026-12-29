@@ -16,6 +16,8 @@ import {
   loadAllPages,
   LOAD_ALL_CALLS_PAGES,
   LOAD_ALL_CALLS_CAP,
+  LOAD_ALL_MEDIA_PAGES,
+  LOAD_ALL_MEDIA_CAP,
 } from "../src/lib/paging.ts";
 import { appValuesForLabel } from "../src/lib/format.ts";
 
@@ -100,6 +102,7 @@ check(threw && calls === 1, "Stop during backoff cancels retry");
 
 // ---- Load all calls: multi-batch, filter bound, stop, short page ----
 check(LOAD_ALL_CALLS_PAGES === 34 && LOAD_ALL_CALLS_CAP === 102000, "load-all-calls cap ~102,000 per tap");
+check(LOAD_ALL_MEDIA_PAGES === 34 && LOAD_ALL_MEDIA_CAP === 102000, "load-all-media cap ~102,000 per tap (was stuck at 100)");
 const mkPage = (n: number, startDay: number, next: string | null) => ({
   events: Array.from({ length: n }, (_, i) => ({
     capturedAt: new Date(Date.UTC(2026, 11, startDay) - i * 60000).toISOString(),

@@ -140,6 +140,8 @@ import {
   retryPage,
   loadAllPages,
   LOAD_ALL_CALLS_CAP,
+  LOAD_ALL_MEDIA_PAGES,
+  LOAD_ALL_MEDIA_CAP,
 } from "../lib/paging.ts";
 
 // The app picker value for "every app at once". Loading follows the picker:
@@ -891,6 +893,19 @@ export function DeviceDetail() {
     exhaustedAll: boolean;
     doneSinceMs: number | null;
   }>({ cursor: { before: null, beforeId: null }, exhaustedAll: false, doneSinceMs: null });
+  // Media paging: initial fetch is one 3,000 batch (was 100, which hid every
+  // older item); "Load more media" / "Load all media" page older batches from
+  // this cursor. hasMore drives the "more may exist" note in the Media tab.
+  const [loadingMedia, setLoadingMedia] = useState(false);
+  const [mediaProgress, setMediaProgress] = useState<string | null>(null);
+  const [mediaNote, setMediaNote] = useState<string | null>(null);
+  const [mediaHasMore, setMediaHasMore] = useState(false);
+  const mediaCancelRef = useRef(false);
+  const mediaCursorRef = useRef<{
+    cursor: { before: string | null; beforeId: string | null };
+    exhausted: boolean;
+    started: boolean;
+  }>({ cursor: { before: null, beforeId: null }, exhausted: false, started: false });
   // Day filter shared by Chats / Alerts / Calls: "all" or a toDateString() value. It is a
   // from-this-day-onwards range. Defaults to "all" so you land on everything — and because "today"
   // is only an option when something was captured today, which would otherwise leave the control
@@ -961,11 +976,25 @@ export function DeviceDetail() {
         api.getEvents(id, "message", MSG_PAGE, { source: "notification" }),
         api.getEvents(id, "call", 100),
         api.getEvents(id, "status", 1),
-        api.getEvents(id, "media", 100),
+        api.getEvents(id, "media", HISTORY_PAGE_SIZE),
       ]);
       setDevice(d.device);
       setBlocked(d.device.blockedApps ?? []);
-      setMediaEvents(md.events as EventEnvelope<MediaPayload>[]);
+      setMediaEvents((prev) =>
+        mergeEvents(prev, md.events as EventEnvelope<MediaPayload>[], LOAD_ALL_STATE_CAP),
+      );
+      // Seed the older-media cursor from the first full batch only; later
+      // polls must not rewind a cursor that Load more/all already advanced.
+      if (!mediaCursorRef.current.started) {
+        mediaCursorRef.current.started = true;
+        if (md.events.length >= HISTORY_PAGE_SIZE && md.nextBefore) {
+          mediaCursorRef.current.cursor = { before: md.nextBefore, beforeId: md.nextBeforeId };
+          setMediaHasMore(true);
+        } else {
+          mediaCursorRef.current.exhausted = true;
+          setMediaHasMore(false);
+        }
+      }
       setChatMsgs((prev) => mergeMsgs(prev, chat.events as EventEnvelope<MessagePayload>[]));
       setNotifMsgs((prev) => mergeMsgs(prev, notif.events as EventEnvelope<MessagePayload>[]));
       setCalls(c.events as EventEnvelope<CallPayload>[]);
@@ -1019,7 +1048,7 @@ export function DeviceDetail() {
           setChatMsgs((prev) => mergeMsgs(prev, msgs.filter((e) => (e.source ?? e.payload.source) === "chat")));
           setNotifMsgs((prev) => mergeMsgs(prev, msgs.filter((e) => (e.source ?? e.payload.source) !== "chat" && (e.source ?? e.payload.source) !== "raw" && (e.source ?? e.payload.source) !== "sms")));
           setCalls((prev) => mergeEvents(prev, by("call") as EventEnvelope<CallPayload>[], 100));
-          setMediaEvents((prev) => mergeEvents(prev, by("media") as EventEnvelope<MediaPayload>[], 100));
+          setMediaEvents((prev) => mergeEvents(prev, by("media") as EventEnvelope<MediaPayload>[], LOAD_ALL_STATE_CAP));
           setEvents((prev) => mergeEvents(prev, by("location") as EventEnvelope<LocationPayload>[], 200));
           setCrossings((prev) => mergeEvents(prev, by("geofence") as EventEnvelope<GeofencePayload>[], 200));
           const usageEvs = by("app_usage") as EventEnvelope<AppUsagePayload>[];
@@ -1337,6 +1366,8 @@ export function DeviceDetail() {
     setSeedDone(false);
     setCacheSaveError(null);
     setChatMsgs([]); setNotifMsgs([]); setCalls([]); setMediaEvents([]);
+    mediaCursorRef.current = { cursor: { before: null, beforeId: null }, exhausted: false, started: false };
+    setMediaHasMore(false); setMediaNote(null); setMediaProgress(null);
     setEvents([]); setCrossings([]); setUsage([]); setStatusEvt(null); setWatchAll(null);
     setCacheNotice(null);
     setCacheState("checking");
@@ -1886,6 +1917,68 @@ export function DeviceDetail() {
       setLoadAllCallsProgress(null);
     }
   }, [id, filterSinceMs, loadingAllCalls]);
+
+  // "Load more media": one more 3,000 batch of older media metadata.
+  // "Load all media": keep paging (34-batch cap per tap, Stop keeps what
+  // loaded). Files stay lazy in the Media component.
+  const loadMediaPages = useCallback(
+    async (all: boolean) => {
+      if (loadingMedia) return;
+      const state = mediaCursorRef.current;
+      if (state.exhausted) {
+        setMediaNote("All media is already loaded — this is the end of the list.");
+        setMediaHasMore(false);
+        return;
+      }
+      mediaCancelRef.current = false;
+      setLoadingMedia(true);
+      setMediaNote(null);
+      setMediaProgress(all ? "Loading all media…" : "Loading more media…");
+      try {
+        const r = await loadAllPages<EventEnvelope<MediaPayload>>(
+          (cursor) =>
+            api.getEvents(id, "media", HISTORY_PAGE_SIZE, {
+              before: cursor.before,
+              beforeId: cursor.beforeId,
+            }) as Promise<{ events: EventEnvelope<MediaPayload>[]; nextBefore: string | null; nextBeforeId: string | null }>,
+          {
+            startCursor: state.cursor,
+            maxPages: all ? LOAD_ALL_MEDIA_PAGES : 1,
+            shouldStop: () => mediaCancelRef.current,
+            onBatch: (kept, progress) => {
+              if (kept.length) {
+                setMediaEvents((prev) => mergeEvents(prev, kept, LOAD_ALL_STATE_CAP));
+              }
+              setMediaProgress(
+                `Loading media… ${progress.total.toLocaleString()} more loaded — ${progress.pages} ${progress.pages === 1 ? "batch" : "batches"} of up to ${HISTORY_PAGE_SIZE.toLocaleString()}.`,
+              );
+            },
+          },
+        );
+        state.started = true;
+        state.cursor = r.cursor;
+        if (r.exhausted) state.exhausted = true;
+        setMediaHasMore(!r.exhausted);
+        setMediaNote(
+          r.stopped
+            ? `Stopped — loaded ${r.total.toLocaleString()} more media items so far. Tap “Load all media” to carry on.`
+            : r.hitCap
+              ? `Loaded ${r.total.toLocaleString()} more media items and stopped at the safety limit for one tap (about ${LOAD_ALL_MEDIA_CAP.toLocaleString()} items). Tap “Load all media” again to carry on older.`
+              : r.exhausted
+                ? `Loaded ${r.total.toLocaleString()} more media items — all media is loaded.`
+                : `Loaded ${r.total.toLocaleString()} more media items. Older media may still exist — tap “Load more media” or “Load all media”.`,
+        );
+      } catch {
+        setMediaNote("Could not finish loading media — check your connection and tap “Load more media” to carry on. What did load is kept.");
+      } finally {
+        setLoadingMedia(false);
+        setMediaProgress(null);
+      }
+    },
+    [id, loadingMedia],
+  );
+  const loadMoreMedia = useCallback(() => void loadMediaPages(false), [loadMediaPages]);
+  const loadAllMedia = useCallback(() => void loadMediaPages(true), [loadMediaPages]);
   // Oldest message loaded so far per source (state is newest-first, so the last row is oldest).
   const oldestLoadedMs: Record<MsgSource, number | null> = {
     chat: chatMsgs.length ? new Date(chatMsgs[chatMsgs.length - 1].capturedAt).getTime() : null,
@@ -3270,7 +3363,20 @@ export function DeviceDetail() {
             <Watchlist deviceId={id} allMatches={watchAll} onTermsChanged={loadWatchAll} onJump={jumpToMatch} />
           )}
 
-          {tab === "media" && <Media deviceId={id} items={mediaEvents} callCount={calls.length} />}
+          {tab === "media" && (
+            <Media
+              deviceId={id}
+              items={mediaEvents}
+              callCount={calls.length}
+              hasMore={mediaHasMore}
+              loading={loadingMedia}
+              progress={mediaProgress}
+              note={mediaNote}
+              onLoadMore={loadMoreMedia}
+              onLoadAll={loadAllMedia}
+              onStop={() => { mediaCancelRef.current = true; }}
+            />
+          )}
 
           {/* ------------------------------------------------------------- Location */}
           {tab === "location" && (

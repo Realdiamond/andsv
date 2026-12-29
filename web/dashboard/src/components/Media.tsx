@@ -35,9 +35,24 @@ function useMediaBlob(deviceId: string, id: string, enabled: boolean): string | 
 
 
 function PhotoTile({ deviceId, id, payload }: { deviceId: string; id: string; payload: MediaPayload }) {
-  const url = useMediaBlob(deviceId, id, true);
+  // Lazy: with thousands of media items loaded, only fetch the file when the
+  // tile is near the viewport — never download every photo up front.
+  const ref = useRef<HTMLAnchorElement>(null);
+  const [near, setNear] = useState(false);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || near) return;
+    if (typeof IntersectionObserver === "undefined") { setNear(true); return; }
+    const io = new IntersectionObserver(
+      (entries) => { if (entries.some((e) => e.isIntersecting)) setNear(true); },
+      { rootMargin: "600px" },
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [near]);
+  const url = useMediaBlob(deviceId, id, near);
   return (
-    <a className="media-tile" href={url ?? undefined} target="_blank" rel="noreferrer" title={payload.app ? appName(payload.app) : "Photo"}>
+    <a ref={ref} className="media-tile" href={url ?? undefined} target="_blank" rel="noreferrer" title={payload.app ? appName(payload.app) : "Photo"}>
       {url ? <img src={url} alt="Captured media" loading="lazy" /> : <div className="media-skel" />}
     </a>
   );
@@ -209,11 +224,27 @@ export function Media({
   deviceId,
   items,
   callCount = 0,
+  hasMore = false,
+  loading = false,
+  progress = null,
+  note = null,
+  onLoadMore,
+  onLoadAll,
+  onStop,
 }: {
   deviceId: string;
   items: EventEnvelope<MediaPayload>[];
   // How many calls have been logged — used to warn when recordings aren't coming through.
   callCount?: number;
+  // Paging (3,000 metadata items per batch; files stay lazy): hasMore means
+  // older media may exist on the server beyond what is loaded here.
+  hasMore?: boolean;
+  loading?: boolean;
+  progress?: string | null;
+  note?: string | null;
+  onLoadMore?: () => void;
+  onLoadAll?: () => void;
+  onStop?: () => void;
 }) {
   // Self-contained day filter, defaulting to today (consistent with Chats / Watchlist).
   // Sub-tab: photos / videos / voice notes / call recordings / documents,
@@ -264,7 +295,7 @@ export function Media({
       <div className="panel-head">
         <ImageIcon size={18} />
         <h2>Media</h2>
-        {items.length > 0 && <span className="panel-head-meta">{pluralize(items.length, "item")}</span>}
+        {items.length > 0 && <span className="panel-head-meta">{pluralize(items.length, "item")} loaded{hasMore ? " — older media may exist" : ""}</span>}
         <label className="day-select">
           <span className="day-select-label">Day</span>
           <select value={day} onChange={(e) => setDay(e.target.value)} aria-label="Filter by day">
@@ -296,6 +327,29 @@ export function Media({
           </button>
         ))}
       </div>
+
+      {(hasMore || loading || note) && (
+        <div className="media-paging" data-testid="media-paging">
+          {progress && <p className="row-sub">{progress}</p>}
+          {note && <p className="row-sub">{note}</p>}
+          {!note && hasMore && !loading && (
+            <p className="row-sub">
+              Showing {items.length.toLocaleString()} loaded media items. Older media may still
+              exist on the server.
+            </p>
+          )}
+          <div className="media-paging-actions">
+            {loading ? (
+              <button className="secondary" onClick={onStop}>Stop loading</button>
+            ) : (
+              <>
+                {hasMore && <button className="secondary" onClick={onLoadMore}>Load more media</button>}
+                {hasMore && <button onClick={onLoadAll}>Load all media</button>}
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       {sub === "call" && recordingsMissing && (
         <div className="media-warn" data-testid="recordings-warn">
