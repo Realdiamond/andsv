@@ -1783,3 +1783,108 @@ test("hidden notification rules: CRUD via config, survive other config saves", a
   assert.deepEqual((await json(removed)).captureSettings.hiddenNotifications, []);
   assert.equal((await put({ hiddenNotifications: [{ id: "", app: "x", pattern: "y" }] })).status, 400);
 });
+
+test("R2 hold while D1 frozen: batch and media drain to R2, other D1 routes still 503, auth required", async () => {
+  // 2026-12-29: drain the phone's Cloudflare queue into R2 hold while
+  // the D1 freeze stays on. Hold uploads are the only exception; every
+  // other guarded route still refuses before touching D1.
+  const out = join(mkdtempSync(join(tmpdir(), "andsv-worker-frozen-hold-")), "worker.mjs");
+  await build({
+    entryPoints: [join(here, "../src/index.ts")], bundle: true, format: "esm",
+    platform: "neutral", conditions: ["worker", "browser"], external: ["node:*"],
+    outfile: out, logLevel: "silent",
+  });
+  const bindings = {
+    ANDSV_JWT_SECRET: "test-secret",
+    ANDSV_ENCRYPTION_KEY: "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+    MESSAGES_PLAINTEXT: "0", D1_DAILY_READ_BUDGET: "3500000",
+  };
+  const mf2 = new Miniflare({
+    script: readFileSync(out, "utf8"), modules: true, compatibilityDate: "2024-11-01",
+    d1Databases: ["DB"], r2Buckets: ["MEDIA"], durableObjects: { RELAY: "StreamRelay" },
+    bindings,
+  });
+  const setOpts = (b) => mf2.setOptions({
+    script: readFileSync(out, "utf8"), modules: true, d1Databases: ["DB"],
+    r2Buckets: ["MEDIA"], durableObjects: { RELAY: "StreamRelay" }, bindings: b,
+  });
+  try {
+    let db = await mf2.getD1Database("DB");
+    const schema = readFileSync(join(here, "../schema.sql"), "utf8");
+    await db.exec(schema.replace(/--.*$/gm, "").replace(/\s+/g, " "));
+    let bucket = await mf2.getR2Bucket("MEDIA");
+    const r2 = async (path, { method = "GET", token, body, headers = {}, raw } = {}) => mf2.dispatchFetch(`http://localhost${path}`, {
+      method,
+      headers: { ...(body !== undefined ? { "content-type": "application/json" } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}), ...headers },
+      body: raw !== undefined ? raw : body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const signup = await r2("/v1/accounts", { method: "POST", body: { email: "frozenhold@example.com", password: "supersecret" } });
+    const accountToken = (await json(signup)).token;
+    const created = await r2("/v1/devices", { method: "POST", token: accountToken, body: { name: "Frozen hold phone" } });
+    const { deviceId, pairCode } = await json(created);
+    const paired = await r2("/v1/pairing", { method: "POST", body: { pairCode, deviceName: "Frozen hold phone", platform: "android", appVersion: "0.9.1", consentAcceptedAt: new Date().toISOString() } });
+    const deviceToken = (await json(paired)).deviceToken;
+    const countEvents = async () =>
+      (await db.prepare("SELECT COUNT(*) c FROM events WHERE device_id = ?").bind(deviceId).first()).c;
+
+    // Freeze + hold: batch accepted into R2, nothing written to D1.
+    await setOpts({ ...bindings, D1_TRAFFIC_BLOCKED: "1", D1_HOLD_TO_R2: "1", D1_HOLD_READ_STOP: "4500000" });
+    db = await mf2.getD1Database("DB");
+    bucket = await mf2.getR2Bucket("MEDIA");
+    const batchBody = { events: [
+      { clientId: "fh1", kind: "message", capturedAt: "2026-12-28T10:00:00.000Z", payload: { app: "WhatsApp", sender: "Sis", text: "drain me", conversation: "Sis" } },
+      { clientId: "fh2", kind: "location", capturedAt: "2026-12-28T10:01:00.000Z", payload: { lat: 7.1, lon: 5.1 } },
+    ] };
+    const held = await r2("/v1/events/batch", { method: "POST", token: deviceToken, body: batchBody });
+    assert.equal(held.status, 201);
+    const heldBody = await json(held);
+    assert.equal(heldBody.held, true);
+    assert.equal(heldBody.stored, 0);
+    assert.deepEqual(heldBody.acceptedClientIds, ["fh1", "fh2"]);
+    assert.equal(await countEvents(), 0);
+    const storedFile = await bucket.get(heldBody.holdKey);
+    assert.equal(await storedFile.text(), JSON.stringify(batchBody));
+    // Retry of the same batch: second hold file, still no D1 write
+    // (import dedups on clientId later).
+    const retry = await r2("/v1/events/batch", { method: "POST", token: deviceToken, body: batchBody });
+    assert.equal(retry.status, 201);
+    assert.notEqual((await json(retry)).holdKey, heldBody.holdKey);
+    assert.equal(await countEvents(), 0);
+    // Auth still required on the hold path.
+    const unauth = await r2("/v1/events/batch", { method: "POST", body: batchBody });
+    assert.equal(unauth.status, 401);
+    const badToken = await r2("/v1/events/batch", { method: "POST", token: "nope", body: batchBody });
+    assert.equal(badToken.status, 401);
+    // Media drains to R2 with a hold event, no D1 row; retry reuses the
+    // same object key.
+    const mediaHeaders = { "content-type": "video/mp4", "x-client-id": "media-fh1", "x-media-type": "video", "x-app": "com.whatsapp", "x-captured-at": "2026-12-28T10:02:00.000Z", "content-length": "5" };
+    const media = await r2("/v1/media", { method: "POST", token: deviceToken, headers: mediaHeaders, raw: new Uint8Array([1, 2, 3, 4, 5]) });
+    assert.equal(media.status, 201);
+    const mediaBody = await json(media);
+    assert.equal(mediaBody.held, true);
+    assert.equal(await countEvents(), 0);
+    const mediaHold = JSON.parse(await (await bucket.get(mediaBody.holdKey)).text());
+    assert.equal(mediaHold.events[0].kind, "media");
+    assert.equal(mediaHold.events[0].clientId, "media-fh1");
+    const mediaKey = mediaHold.events[0].payload.key;
+    assert.ok(mediaKey.startsWith(`media/${deviceId}/hold-`));
+    assert.equal((await bucket.head(mediaKey)).size, 5);
+    const mediaRetry = await r2("/v1/media", { method: "POST", token: deviceToken, headers: mediaHeaders, raw: new Uint8Array([1, 2, 3, 4, 5]) });
+    assert.equal(mediaRetry.status, 201);
+    const mediaRetryHold = JSON.parse(await (await bucket.get((await json(mediaRetry)).holdKey)).text());
+    assert.equal(mediaRetryHold.events[0].payload.key, mediaKey);
+    // Other guarded D1 routes still frozen.
+    const read = await r2(`/v1/devices/${deviceId}/events`, { token: accountToken });
+    assert.equal(read.status, 503);
+    assert.equal((await json(read)).error, "d1_traffic_blocked");
+    const rules = await r2("/v1/rules", { token: deviceToken });
+    assert.equal(rules.status, 503);
+    // Frozen without hold: uploads refused again.
+    await setOpts({ ...bindings, D1_TRAFFIC_BLOCKED: "1", D1_HOLD_TO_R2: "0" });
+    db = await mf2.getD1Database("DB");
+    const refused = await r2("/v1/events/batch", { method: "POST", token: deviceToken, body: batchBody });
+    assert.equal(refused.status, 503);
+    assert.equal((await json(refused)).error, "d1_traffic_blocked");
+    assert.equal(await countEvents(), 0);
+  } finally { await mf2.dispose(); }
+});

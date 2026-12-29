@@ -581,23 +581,25 @@ app.use("*", async (c, next) => {
       DASHBOARD_READ_ROUTES.some((re) => re.test(path))) {
     return c.json({ error: "dashboard_reads_blocked", retryAfter: nextUtcMidnight() }, 503);
   }
+  // R2 hold mode (2026-12-12, extended 2026-12-29): phone uploads bypass
+  // the D1 budget guard AND the D1 freeze — no budget load, no lazy
+  // migrations, no guard check — so a hold batch costs zero D1 rows
+  // except the 1-row device-token lookup in the handler, and writes
+  // nothing to D1: batches and media land in R2 hold files instead.
+  // This is how the phone queue drains while D1 stays frozen. Every
+  // other guarded route still hits the freeze below.
+  if (c.env.D1_HOLD_TO_R2 === "1" && c.req.method === "POST" &&
+      (path === "/v1/events" || path === "/v1/events/batch" || path === "/v1/media")) {
+    return next();
+  }
   // D1 traffic freeze for debugging (2026-12-10): refuse every guarded D1
   // route before any D1 touch — no budget load, no lazy migrations — so a
   // frozen upload/download costs zero rows. Wins over the device
-  // exemptions; server list and /health never reach this check.
+  // exemptions; server list and /health never reach this check. The only
+  // exception is the R2 hold upload path above, which writes no D1.
   if (c.env.D1_TRAFFIC_BLOCKED === "1" &&
       GUARDED.some((re) => re.test(`${c.req.method} ${path}`))) {
     return c.json({ error: "d1_traffic_blocked", retryAfter: nextUtcMidnight() }, 503);
-  }
-  // R2 hold mode (2026-12-12): phone uploads bypass the D1 budget guard
-  // entirely — no budget load, no lazy migrations, no guard check — so a
-  // hold batch costs zero D1 rows except the 1-row device-token lookup in
-  // the handler. The freeze above still wins: while frozen, nothing is
-  // accepted at all. The hold handler itself enforces the 4.5M read stop
-  // (D1_HOLD_READ_STOP) before saving anything.
-  if (c.env.D1_HOLD_TO_R2 === "1" && c.req.method === "POST" &&
-      (path === "/v1/events" || path === "/v1/events/batch")) {
-    return next();
   }
   const rawDb = c.env.DB;
   await loadBudget(rawDb);
@@ -2048,6 +2050,11 @@ const holdReadStop = (env: Env): number => {
 // false (proceed) when the counter cannot be read, so a D1 outage never
 // blocks the hold path by itself.
 async function holdReadLimitReached(env: Env): Promise<boolean> {
+  // While D1 is frozen the hold path must not touch D1 at all beyond the
+  // device-token lookup, so the read stop (which reads the shared
+  // counter) does not apply: draining to R2 is the point of the freeze
+  // exception, and each batch costs ~1 D1 read, nowhere near the stop.
+  if (env.D1_TRAFFIC_BLOCKED === "1") return false;
   const shared = await sharedBudgetRows(env.DB);
   return shared >= 0 && shared >= holdReadStop(env);
 }
@@ -2728,6 +2735,56 @@ app.post("/v1/media", async (c) => {
   if (!c.env.MEDIA) return c.json({ error: "media_unavailable" }, 503);
 
   const clientId = c.req.header("x-client-id") || undefined;
+  // Hold mode (incl. while D1 is frozen): the file goes to R2 and its
+  // media event goes into an R2 hold file, so pending media drains with
+  // zero D1 writes. The object key is deterministic per clientId, so a
+  // retry overwrites the same bytes instead of duplicating the file;
+  // the duplicate hold event dedups on clientId at import. Accept only
+  // after the object size and the hold file verify in R2.
+  if (c.env.D1_HOLD_TO_R2 === "1") {
+    if (await holdReadLimitReached(c.env)) {
+      return c.json({ error: "hold_read_limit_reached", retryAfter: nextUtcMidnight() }, 503);
+    }
+    const size = Number(c.req.header("content-length") || "0");
+    if (!Number.isFinite(size) || size <= 0 || size > MEDIA_MAX_BYTES || !c.req.raw.body) {
+      return c.json({ error: "invalid_body" }, 400);
+    }
+    const contentType = c.req.header("content-type") || "application/octet-stream";
+    const key = clientId
+      ? `media/${device.id}/hold-${await sha256Hex(clientId)}`
+      : `media/${device.id}/${crypto.randomUUID()}`;
+    await c.env.MEDIA.put(key, c.req.raw.body, { httpMetadata: { contentType } });
+    const head = await c.env.MEDIA.head(key).catch(() => null);
+    if (!head || head.size !== size) {
+      return c.json({ error: "hold_verify_failed", retryAfter: nextUtcMidnight() }, 503);
+    }
+    const now = new Date().toISOString();
+    const payload = {
+      key,
+      mediaType: (c.req.header("x-media-type") || "file").slice(0, 24),
+      contentType,
+      size,
+      app: c.req.header("x-app") || undefined,
+      name: c.req.header("x-name") || undefined,
+      durationSec: Number(c.req.header("x-duration-sec") || "") || undefined,
+    };
+    const heldEvent = {
+      kind: "media",
+      capturedAt: c.req.header("x-captured-at") || now,
+      payload,
+      clientId,
+    };
+    const rawText = JSON.stringify({ events: [heldEvent] });
+    const holdFileKey = holdKey(device.id, now, 1);
+    await c.env.MEDIA.put(holdFileKey, rawText, {
+      httpMetadata: { contentType: "application/json" },
+      customMetadata: { deviceId: device.id, receivedAt: now, count: "1" },
+    });
+    if (!(await verifyHoldFile(c.env.MEDIA, holdFileKey, rawText))) {
+      return c.json({ error: "hold_verify_failed", retryAfter: nextUtcMidnight() }, 503);
+    }
+    return c.json({ id: crypto.randomUUID(), deduped: false, held: true, holdKey: holdFileKey }, 201);
+  }
   if (clientId) {
     // .all(), not .first(): same guard-counting reason as the dedup lookups
     // in insertEvent — .first() counted as 1 row no matter how much it scanned.
