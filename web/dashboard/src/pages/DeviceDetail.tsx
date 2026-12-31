@@ -793,6 +793,10 @@ export function DeviceDetail() {
   const [mediaEvents, setMediaEvents] = useState<EventEnvelope<MediaPayload>[]>([]);
   const [capture, setCapture] = useState<CaptureSettings>(DEFAULT_CAPTURE_SETTINGS);
   const [captureError, setCaptureError] = useState<string | null>(null);
+  // Staged max-media value (MB). Null = no unsaved edit. The old slider saved
+  // on touch/mouse release, so a scroll touch changed it by accident
+  // (100 -> 42, then 100 -> 1). Now nothing saves until Save is tapped.
+  const [maxMediaDraft, setMaxMediaDraft] = useState<number | null>(null);
   const captureLoaded = useRef(false);
   // Last values the server confirmed; a failed save reverts the toggles here.
   const captureSaved = useRef<CaptureSettings>(DEFAULT_CAPTURE_SETTINGS);
@@ -3849,15 +3853,76 @@ export function DeviceDetail() {
                   </label>
                 </li>
                 {capture.limitMediaSize && (
-                  <li className="toggle-row">
+                  <li className="toggle-row" data-testid="max-media-size">
                     <div>
                       <div className="toggle-title">Skip files larger than {capture.maxMediaMb} MB</div>
-                      <div className="toggle-sub">Keeps big files from using storage and data</div>
+                      <div className="toggle-sub">
+                        Keeps big files from using storage and data. Saved value: {capture.maxMediaMb} MB.
+                        {maxMediaDraft !== null && maxMediaDraft !== capture.maxMediaMb
+                          ? ` Unsaved change: ${maxMediaDraft} MB — tap Save to apply it.`
+                          : " Use − / + or type a value, then tap Save."}
+                      </div>
                     </div>
-                    <input type="range" min={1} max={100} step={1} value={capture.maxMediaMb}
-                      onChange={(e) => setCapture({ ...capture, maxMediaMb: Number(e.target.value) })}
-                      onMouseUp={() => saveCapture(capture)} onTouchEnd={() => saveCapture(capture)}
-                      aria-label="Max media size in MB" style={{ maxWidth: 160 }} />
+                    <div style={{ display: "flex", alignItems: "center", gap: "0.4rem", flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="secondary"
+                        aria-label="Decrease max media size"
+                        onClick={() =>
+                          setMaxMediaDraft(Math.max(1, (maxMediaDraft ?? capture.maxMediaMb) - 5))}
+                      >
+                        −
+                      </button>
+                      <input
+                        type="number"
+                        min={1}
+                        max={100}
+                        step={1}
+                        inputMode="numeric"
+                        value={maxMediaDraft ?? capture.maxMediaMb}
+                        aria-label="Max media size in MB"
+                        style={{ width: 72, textAlign: "center" }}
+                        onChange={(e) => {
+                          const n = Number(e.target.value);
+                          if (Number.isFinite(n)) {
+                            setMaxMediaDraft(Math.min(100, Math.max(1, Math.round(n))));
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="secondary"
+                        aria-label="Increase max media size"
+                        onClick={() =>
+                          setMaxMediaDraft(Math.min(100, (maxMediaDraft ?? capture.maxMediaMb) + 5))}
+                      >
+                        +
+                      </button>
+                      <button
+                        type="button"
+                        className="primary"
+                        data-testid="max-media-save"
+                        disabled={maxMediaDraft === null || maxMediaDraft === capture.maxMediaMb}
+                        onClick={() => {
+                          if (maxMediaDraft !== null && maxMediaDraft !== capture.maxMediaMb) {
+                            void saveCapture({ ...capture, maxMediaMb: maxMediaDraft });
+                            setMaxMediaDraft(null);
+                          }
+                        }}
+                      >
+                        Save
+                      </button>
+                      {maxMediaDraft !== null && maxMediaDraft !== capture.maxMediaMb && (
+                        <button
+                          type="button"
+                          className="secondary"
+                          data-testid="max-media-cancel"
+                          onClick={() => setMaxMediaDraft(null)}
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
                   </li>
                 )}
               </ul>
