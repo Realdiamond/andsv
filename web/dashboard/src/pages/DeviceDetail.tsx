@@ -591,7 +591,8 @@ type TabId =
   | "apps"
   | "live"
   | "setup"
-  | "device";
+  | "device"
+  | "settings";
 
 // `primary` tabs stay in the main bar; the rest live under a "More" menu so the mobile bar isn't crammed.
 const TABS: { id: TabId; label: string; icon: LucideIcon; primary?: boolean }[] = [
@@ -610,7 +611,8 @@ const TABS: { id: TabId; label: string; icon: LucideIcon; primary?: boolean }[] 
   { id: "apps", label: "Apps", icon: AppWindow },
   { id: "live", label: "Live", icon: ScreenShare },
   { id: "setup", label: "Setup", icon: ListChecks },
-  { id: "device", label: "Device", icon: Settings },
+  { id: "device", label: "Device", icon: Smartphone },
+  { id: "settings", label: "Settings", icon: Settings },
 ];
 const PRIMARY_TABS = TABS.filter((t) => t.primary);
 const MORE_TABS = TABS.filter((t) => !t.primary);
@@ -3780,7 +3782,7 @@ export function DeviceDetail() {
           )}
 
           {/* ------------------------------------------------------------- Device */}
-          {tab === "device" && (
+          {tab === "settings" && (
             <>
             <section className="panel" data-testid="capture-settings">
               <div className="panel-head">
@@ -3986,6 +3988,10 @@ export function DeviceDetail() {
               appVersion={activity.appVersion}
               configVersion={activity.configVersion}
             />
+            </>
+          )}
+          {tab === "device" && (
+            <>
             <section className="panel" data-testid="server-list">
               <div className="panel-head">
                 <Server size={18} />
